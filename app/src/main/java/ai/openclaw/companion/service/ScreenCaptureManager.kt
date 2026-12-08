@@ -383,14 +383,15 @@ object ScreenCaptureManager {
                 return false
             }
 
-            var newReader: ImageReader? = null
+            var unownedReader: ImageReader? = null
             return try {
-                newReader = ImageReader.newInstance(
+                val reader = ImageReader.newInstance(
                     targetW,
                     targetH,
                     PixelFormat.RGBA_8888,
                     IMAGE_READER_MAX_IMAGES
                 )
+                unownedReader = reader
 
                 // Publish generation, dimensions, and warmFlag *before* attaching the surface
                 // so the very first SurfaceFlinger frame can never be dropped or cleared by a race.
@@ -406,7 +407,7 @@ object ScreenCaptureManager {
                     warmFlag = true
                 }
 
-                newReader.setOnImageAvailableListener({ r -> onImageAvailable(r, gen) }, handler)
+                reader.setOnImageAvailableListener({ r -> onImageAvailable(r, gen) }, handler)
 
                 if (existingVd != null) {
                     try {
@@ -414,13 +415,13 @@ object ScreenCaptureManager {
                         if (sizeChanged) {
                             existingVd.resize(targetW, targetH, dims.densityDpi)
                         }
-                        existingVd.surface = newReader.surface
+                        existingVd.surface = reader.surface
                         try {
                             existingReader?.setOnImageAvailableListener(null, null)
                             existingReader?.close()
                         } catch (_: Exception) {}
-                        imageReader = newReader
-                        newReader = null
+                        imageReader = reader
+                        unownedReader = null
                     } catch (e: Exception) {
                         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
                             // Android 14+ forbids calling createVirtualDisplay() again on the same token
@@ -437,12 +438,12 @@ object ScreenCaptureManager {
                             targetH,
                             dims.densityDpi,
                             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                            newReader.surface,
+                            reader.surface,
                             virtualDisplayCallback,
                             handler
                         )
-                        imageReader = newReader
-                        newReader = null
+                        imageReader = reader
+                        unownedReader = null
                     }
                 } else {
                     virtualDisplay = mp.createVirtualDisplay(
@@ -451,18 +452,18 @@ object ScreenCaptureManager {
                         targetH,
                         dims.densityDpi,
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                        newReader.surface,
+                        reader.surface,
                         virtualDisplayCallback,
                         handler
                     )
-                    imageReader = newReader
-                    newReader = null
+                    imageReader = reader
+                    unownedReader = null
                 }
 
                 touchIdleTimerLocked()
                 true
             } catch (e: SecurityException) {
-                try { newReader?.close() } catch (_: Exception) {}
+                try { unownedReader?.close() } catch (_: Exception) {}
                 lastError = "VirtualDisplay permission revoked: ${e.message}"
                 destroyVirtualDisplayLocked()
                 try { mediaProjection?.stop() } catch (_: Exception) {}
@@ -470,7 +471,7 @@ object ScreenCaptureManager {
                 isGranted = false
                 null
             } catch (e: Exception) {
-                try { newReader?.close() } catch (_: Exception) {}
+                try { unownedReader?.close() } catch (_: Exception) {}
                 lastError = "VirtualDisplay setup failed: ${e.message}"
                 pauseVirtualDisplayLocked()
                 null
