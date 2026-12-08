@@ -11,6 +11,30 @@ fi
 
 BASE_URL="${AI_COMPANION_URL:-http://127.0.0.1:18790}"
 
+json_escape() {
+    if command -v jq >/dev/null 2>&1; then
+        printf '%s' "$1" | jq -Rs .
+        return
+    fi
+    printf '%sX' "$1" | awk '
+        { lines[NR] = $0 }
+        END {
+            sub(/X$/, "", lines[NR])
+            printf "\""
+            for (i = 1; i <= NR; i++) {
+                s = lines[i]
+                gsub(/\\/, "\\\\", s)
+                gsub(/"/, "\\\"", s)
+                gsub(/\r/, "\\r", s)
+                gsub(/\t/, "\\t", s)
+                if (i > 1) printf "\\n"
+                printf "%s", s
+            }
+            printf "\""
+        }
+    '
+}
+
 usage() {
     cat << 'EOF'
 AI Companion CLI Helper (Bash/curl)
@@ -109,11 +133,11 @@ case "$CMD" in
             exit 1
         fi
         TEXT="$1"
-        VIEW_ID="$2"
+        VIEW_ID="${2:-}"
         if [ -n "$VIEW_ID" ]; then
-            PAYLOAD=$(printf '{"text":%s,"viewId":%s}' "$(printf '%s' "$TEXT" | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/"/')" "$(printf '%s' "$VIEW_ID" | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/"/')")
+            PAYLOAD=$(printf '{"text":%s,"viewId":%s}' "$(json_escape "$TEXT")" "$(json_escape "$VIEW_ID")")
         else
-            PAYLOAD=$(printf '{"text":%s}' "$(printf '%s' "$TEXT" | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/"/')")
+            PAYLOAD=$(printf '{"text":%s}' "$(json_escape "$TEXT")")
         fi
         curl -s -X POST "${BASE_URL}/type" \
             -H "Content-Type: application/json" \
@@ -126,9 +150,9 @@ case "$CMD" in
             exit 1
         fi
         if [[ "$1" == *"://"* ]]; then
-            PAYLOAD=$(printf '{"action":"android.intent.action.VIEW","uri":%s}' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/"/')")
+            PAYLOAD=$(printf '{"action":"android.intent.action.VIEW","uri":%s}' "$(json_escape "$1")")
         else
-            PAYLOAD=$(printf '{"package":%s}' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/"/')")
+            PAYLOAD=$(printf '{"package":%s}' "$(json_escape "$1")")
         fi
         curl -s -X POST "${BASE_URL}/intent" \
             -H "Content-Type: application/json" \
@@ -137,21 +161,26 @@ case "$CMD" in
         ;;
     packages)
         Q="${1:-}"
-        curl -s "${BASE_URL}/packages?q=${Q}&limit=100"
+        curl -s -G "${BASE_URL}/packages" --data-urlencode "q=${Q}" --data-urlencode "limit=100"
         echo ""
         ;;
     screenshot)
         OUT="${1:-screenshot.jpg}"
-        curl -s "${BASE_URL}/screenshot" -o "$OUT"
-        echo "Screenshot saved to $OUT"
+        if curl -fsS "${BASE_URL}/screenshot" -o "$OUT"; then
+            echo "Screenshot saved to $OUT"
+        else
+            rm -f "$OUT"
+            echo "Failed to capture screenshot" >&2
+            exit 1
+        fi
         ;;
     notifications)
         curl -s "${BASE_URL}/notifications"
         echo ""
         ;;
     clipboard)
-        if [ -n "$1" ]; then
-            PAYLOAD=$(printf '{"text":%s}' "$(printf '%s' "$1" | sed 's/\\/\\\\/g; s/"/\\"/g; s/^/"/; s/$/"/')")
+        if [ -n "${1:-}" ]; then
+            PAYLOAD=$(printf '{"text":%s}' "$(json_escape "$1")")
             curl -s -X POST "${BASE_URL}/clipboard" \
                 -H "Content-Type: application/json" \
                 -d "$PAYLOAD"
@@ -167,7 +196,7 @@ case "$CMD" in
         ;;
     contacts)
         Q="${1:-}"
-        curl -s "${BASE_URL}/contacts?q=${Q}&limit=50"
+        curl -s -G "${BASE_URL}/contacts" --data-urlencode "q=${Q}" --data-urlencode "limit=50"
         echo ""
         ;;
     calls)

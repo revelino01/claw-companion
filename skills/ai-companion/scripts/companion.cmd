@@ -66,23 +66,47 @@ if /i "%CMD%"=="press" (
     exit /b 0
 )
 if /i "%CMD%"=="type" (
+    set "TXT=%~2"
+    set "TXT=!TXT:\=\\!"
+    set "TXT=!TXT:"=\"!"
+    set "BODY_FILE=%TEMP%\claw_body_%RANDOM%%RANDOM%.json"
     if "%~3"=="" (
-        curl.exe -s -X POST "%BASE_URL%/type" -H "Content-Type: application/json" -d "{\"text\":\"%~2\"}"
+        >"!BODY_FILE!" echo {"text":"!TXT!"}
     ) else (
-        curl.exe -s -X POST "%BASE_URL%/type" -H "Content-Type: application/json" -d "{\"text\":\"%~2\",\"viewId\":\"%~3\"}"
+        set "VID=%~3"
+        set "VID=!VID:\=\\!"
+        set "VID=!VID:"=\"!"
+        >"!BODY_FILE!" echo {"text":"!TXT!","viewId":"!VID!"}
     )
+    curl.exe -s -X POST "%BASE_URL%/type" -H "Content-Type: application/json" --data-binary "@!BODY_FILE!"
+    del /f /q "!BODY_FILE!" >nul 2>nul
     echo.
     exit /b 0
 )
 if /i "%CMD%"=="launch" (
-    curl.exe -s -X POST "%BASE_URL%/intent" -H "Content-Type: application/json" -d "{\"package\":\"%~2\"}"
+    set "TGT=%~2"
+    set "TGT_ESC=!TGT:\=\\!"
+    set "TGT_ESC=!TGT_ESC:"=\"!"
+    set "BODY_FILE=%TEMP%\claw_body_%RANDOM%%RANDOM%.json"
+    if not "!TGT:://=!"=="!TGT!" (
+        >"!BODY_FILE!" echo {"action":"android.intent.action.VIEW","uri":"!TGT_ESC!"}
+    ) else (
+        >"!BODY_FILE!" echo {"package":"!TGT_ESC!"}
+    )
+    curl.exe -s -X POST "%BASE_URL%/intent" -H "Content-Type: application/json" --data-binary "@!BODY_FILE!"
+    del /f /q "!BODY_FILE!" >nul 2>nul
     echo.
     exit /b 0
 )
 if /i "%CMD%"=="screenshot" (
     set "OUT=screenshot.jpg"
     if not "%~2"=="" set "OUT=%~2"
-    curl.exe -s "%BASE_URL%/screenshot" -o "!OUT!"
+    curl.exe -fsS "%BASE_URL%/screenshot" -o "!OUT!"
+    if !ERRORLEVEL! neq 0 (
+        if exist "!OUT!" del /f /q "!OUT!" >nul 2>nul
+        echo Failed to capture screenshot >&2
+        exit /b 1
+    )
     echo Screenshot saved to !OUT!
     exit /b 0
 )
@@ -95,7 +119,13 @@ if /i "%CMD%"=="clipboard" (
     if "%~2"=="" (
         curl.exe -s "%BASE_URL%/clipboard"
     ) else (
-        curl.exe -s -X POST "%BASE_URL%/clipboard" -H "Content-Type: application/json" -d "{\"text\":\"%~2\"}"
+        set "CLIP=%~2"
+        set "CLIP=!CLIP:\=\\!"
+        set "CLIP=!CLIP:"=\"!"
+        set "BODY_FILE=%TEMP%\claw_body_%RANDOM%%RANDOM%.json"
+        >"!BODY_FILE!" echo {"text":"!CLIP!"}
+        curl.exe -s -X POST "%BASE_URL%/clipboard" -H "Content-Type: application/json" --data-binary "@!BODY_FILE!"
+        del /f /q "!BODY_FILE!" >nul 2>nul
     )
     echo.
     exit /b 0

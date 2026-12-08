@@ -56,6 +56,8 @@ class ClawNotificationListener : NotificationListenerService() {
                 "bigText" to bigText
             )
 
+            // Replace prior entry with the same key so progress-bar updates do not fill the queue
+            sbn.key?.let { k -> recentNotifications.removeIf { it["key"] == k } }
             recentNotifications.add(entry)
             while (recentNotifications.size > MAX_NOTIFICATIONS) {
                 recentNotifications.poll()

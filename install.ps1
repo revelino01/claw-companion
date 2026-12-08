@@ -23,8 +23,12 @@ try {
     # 1. Fetch Skill Files
     Write-Host "[1/4] Fetching skill files..." -ForegroundColor Yellow
 
-    $LocalSkillDir = Join-Path $PSScriptRoot "skills\ai-companion"
-    if (Test-Path (Join-Path $LocalSkillDir "SKILL.md")) {
+    $LocalSkillDir = if ($PSScriptRoot) {
+        Join-Path $PSScriptRoot "skills\ai-companion"
+    } else {
+        Join-Path (Get-Location).Path "skills\ai-companion"
+    }
+    if ($LocalSkillDir -and (Test-Path (Join-Path $LocalSkillDir "SKILL.md"))) {
         Write-Host "  -> Using local repository files..." -ForegroundColor DarkGray
         Copy-Item -Path "$LocalSkillDir\*" -Destination $TempDir -Recurse -Force
     } else {
@@ -36,6 +40,11 @@ try {
         Invoke-WebRequest -Uri "$RepoRaw/skills/ai-companion/references/api_reference.md" -OutFile "$TempDir\references\api_reference.md" -UseBasicParsing
         Invoke-WebRequest -Uri "$RepoRaw/skills/ai-companion/scripts/companion.py" -OutFile "$TempDir\scripts\companion.py" -UseBasicParsing
         Invoke-WebRequest -Uri "$RepoRaw/skills/ai-companion/scripts/companion.cmd" -OutFile "$TempDir\scripts\companion.cmd" -UseBasicParsing
+        try {
+            Invoke-WebRequest -Uri "$RepoRaw/skills/ai-companion/scripts/fast_client.py" -OutFile "$TempDir\scripts\fast_client.py" -UseBasicParsing
+        } catch {
+            # Optional until fast_client.py is merged into main
+        }
     }
 
     # 2. Define Target Harness Locations

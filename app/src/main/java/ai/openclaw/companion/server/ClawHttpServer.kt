@@ -25,38 +25,20 @@ import fi.iki.elonen.NanoHTTPD
 import java.io.ByteArrayOutputStream
 import java.io.ByteArrayInputStream
 import java.io.IOException
-import java.io.OutputStream
+import java.nio.charset.StandardCharsets
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
 
 class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0.0.1", port) {
 
+    companion object {
+        private const val MAX_BODY_BYTES = 4 * 1024 * 1024
+    }
+
     private val gson = Gson()
     private val mainHandler = Handler(Looper.getMainLooper())
     private val startedAtMs = System.currentTimeMillis()
-
-    init {
-        // High-performance: store temporary POST request bodies in memory to avoid flash storage I/O
-        tempFileManagerFactory = TempFileManagerFactory {
-            object : TempFileManager {
-                private val tempFiles = mutableListOf<TempFile>()
-                override fun createTempFile(filename_hint: String?): TempFile {
-                    val tempFile = object : TempFile {
-                        private val stream = ByteArrayOutputStream()
-                        override fun open(): OutputStream = stream
-                        override fun delete() { stream.reset() }
-                        override fun getName(): String = "memory_temp"
-                    }
-                    tempFiles.add(tempFile)
-                    return tempFile
-                }
-                override fun clear() {
-                    tempFiles.clear()
-                }
-            }
-        }
-    }
 
     override fun serve(session: IHTTPSession): Response {
         // Handle CORS preflight
@@ -141,7 +123,7 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
                 // ─── Settings Database ──────────────────────
                 uri.startsWith("/settings/") && method == Method.GET -> getSettings(uri, params)
                 uri.startsWith("/settings/") && method == Method.POST -> writeSetting(uri, session)
-                uri.startsWith("/settings/") && method == Method.DELETE -> deleteSetting(uri, session)
+                uri.startsWith("/settings/") && method == Method.DELETE -> deleteSetting(uri, params, session)
 
                 // ─── Service Control ────────────────────────
                 uri == "/stop" && method == Method.POST -> stopService()
@@ -819,6 +801,9 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
         val namespace = getSettingsNamespace(uri)
         if (namespace.isEmpty()) return errorResponse(400, "Invalid settings namespace. Use /settings/system, /settings/secure, or /settings/global")
 
+        if (namespace == "system" && !Settings.System.canWrite(context)) {
+            return errorResponse(403, "WRITE_SETTINGS not granted. Enable 'Modify system settings' for ${context.packageName}.")
+        }
         if ((namespace == "secure" || namespace == "global") && !canWriteSecureSettings()) {
             return errorResponse(403, "WRITE_SECURE_SETTINGS not granted. Run: adb shell pm grant ${context.packageName} android.permission.WRITE_SECURE_SETTINGS")
         }
@@ -868,16 +853,20 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
         }
     }
 
-    private fun deleteSetting(uri: String, session: IHTTPSession): Response {
+    private fun deleteSetting(uri: String, params: Map<String, String>, session: IHTTPSession): Response {
         val namespace = getSettingsNamespace(uri)
         if (namespace.isEmpty()) return errorResponse(400, "Invalid settings namespace. Use /settings/system, /settings/secure, or /settings/global")
 
+        if (namespace == "system" && !Settings.System.canWrite(context)) {
+            return errorResponse(403, "WRITE_SETTINGS not granted. Enable 'Modify system settings' for ${context.packageName}.")
+        }
         if ((namespace == "secure" || namespace == "global") && !canWriteSecureSettings()) {
             return errorResponse(403, "WRITE_SECURE_SETTINGS not granted. Run: adb shell pm grant ${context.packageName} android.permission.WRITE_SECURE_SETTINGS")
         }
 
-        val req = parseBody(session, SettingsDeleteRequest::class.java) ?: return errorResponse(400, "Invalid request. Expected: {\"key\": \"...\"}")
-        val key = req.key ?: return errorResponse(400, "Missing key")
+        val req = parseBody(session, SettingsDeleteRequest::class.java)
+        val key = req?.key ?: params["key"]
+            ?: return errorResponse(400, "Invalid request. Expected JSON {\"key\": \"...\"} or ?key=...")
 
         return try {
             val success = when (namespace) {
@@ -906,11 +895,16 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
     private fun stopService(): Response {
         ScreenCaptureManager.releaseProjection()
         ClawForegroundService.setServiceEnabled(context, false)
-        val intent = Intent(context, ClawForegroundService::class.java).apply {
-            action = ClawForegroundService.ACTION_STOP
-        }
-        context.startService(intent)
-        context.stopService(Intent(context, ClawForegroundService::class.java))
+        // Delay stop slightly so NanoHTTPD can flush this JSON response before closing the socket
+        mainHandler.postDelayed({
+            try {
+                val intent = Intent(context, ClawForegroundService::class.java).apply {
+                    action = ClawForegroundService.ACTION_STOP
+                }
+                context.startService(intent)
+                context.stopService(Intent(context, ClawForegroundService::class.java))
+            } catch (_: Exception) {}
+        }, 150L)
         return json(ApiResponse(true, "Stopping service"))
     }
 
@@ -933,33 +927,42 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
         return params
     }
 
+    /**
+     * Read the raw request body directly from the socket InputStream in memory.
+     * Avoids both NanoHTTPD 2.3.1's 1 KB temp-file offload (`RandomAccessFile`)
+     * and its omission of body parsing for `DELETE` requests.
+     */
+    private fun readBodyString(session: IHTTPSession): String? {
+        val contentLength = session.headers?.get("content-length")?.trim()?.toLongOrNull() ?: 0L
+        if (contentLength <= 0L || contentLength > MAX_BODY_BYTES) return null
+        val targetLen = contentLength.toInt()
+        val buf = ByteArray(targetLen)
+        val input = session.inputStream
+        var offset = 0
+        while (offset < targetLen) {
+            val n = input.read(buf, offset, targetLen - offset)
+            if (n <= 0) break
+            offset += n
+        }
+        if (offset < targetLen) return null
+        return String(buf, 0, offset, StandardCharsets.UTF_8)
+    }
+
     private fun <T> parseBody(session: IHTTPSession, clazz: Class<T>): T? {
         return try {
-            val contentLength = session.headers?.get("content-length")?.toLong() ?: 0L
-            if (contentLength > 0L) {
-                val bodyMap = mutableMapOf<String, String>()
-                session.parseBody(bodyMap)
-                val postData = bodyMap["postData"] ?: return null
-                gson.fromJson(postData, clazz)
-            } else {
-                null
-            }
-        } catch (e: Exception) {
+            val postData = readBodyString(session) ?: return null
+            gson.fromJson(postData, clazz)
+        } catch (_: Exception) {
             null
         }
     }
 
     private fun parseJsonBody(session: IHTTPSession): Map<String, String>? {
         return try {
-            val contentLength = session.headers?.get("content-length")?.toLong() ?: 0L
-            if (contentLength > 0L) {
-                val bodyMap = mutableMapOf<String, String>()
-                session.parseBody(bodyMap)
-                val postData = bodyMap["postData"] ?: return null
-                val type = object : TypeToken<Map<String, String>>() {}.type
-                gson.fromJson<Map<String, String>>(postData, type)
-            } else null
-        } catch (e: Exception) {
+            val postData = readBodyString(session) ?: return null
+            val type = object : TypeToken<Map<String, String>>() {}.type
+            gson.fromJson<Map<String, String>>(postData, type)
+        } catch (_: Exception) {
             null
         }
     }

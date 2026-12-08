@@ -37,9 +37,10 @@ else
     curl -fsSL "${REPO_RAW}/references/api_reference.md" -o "$TMP_DIR/references/api_reference.md"
     curl -fsSL "${REPO_RAW}/scripts/companion.sh" -o "$TMP_DIR/scripts/companion.sh"
     curl -fsSL "${REPO_RAW}/scripts/companion.py" -o "$TMP_DIR/scripts/companion.py"
+    curl -fsSL "${REPO_RAW}/scripts/fast_client.py" -o "$TMP_DIR/scripts/fast_client.py" 2>/dev/null || rm -f "$TMP_DIR/scripts/fast_client.py"
 fi
 
-chmod +x "$TMP_DIR/scripts/companion.sh" "$TMP_DIR/scripts/companion.py" 2>/dev/null || true
+chmod +x "$TMP_DIR/scripts/companion.sh" "$TMP_DIR/scripts/companion.py" "$TMP_DIR/scripts/fast_client.py" 2>/dev/null || true
 
 # 2. Identify Target Directories for Supported AI Harnesses
 echo "[2/4] Detecting AI harnesses..."
@@ -77,7 +78,7 @@ for ((i=0; i<${#HARNESS_TARGETS[@]}; i+=2)); do
     # Always install to standard locations so any installed harness will immediately find it
     mkdir -p "$DEST/scripts" "$DEST/references"
     cp -r "$TMP_DIR"/* "$DEST/"
-    chmod +x "$DEST/scripts/companion.sh" "$DEST/scripts/companion.py" 2>/dev/null || true
+    chmod +x "$DEST/scripts/companion.sh" "$DEST/scripts/companion.py" "$DEST/scripts/fast_client.py" 2>/dev/null || true
     echo "  ✓ $NAME -> $DEST"
     INSTALLED_COUNT=$((INSTALLED_COUNT + 1))
 done
