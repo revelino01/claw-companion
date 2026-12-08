@@ -75,8 +75,12 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
                 uri == "/" || uri == "/health" -> json(ApiResponse(true, mapOf(
                     "status" to "running",
                     "port" to listeningPort,
+                    "framePort" to ClawForegroundService.actualFramePort,
+                    "inputPort" to ClawForegroundService.actualInputPort,
                     "accessibility" to (ClawAccessibilityService.instance != null),
                     "notificationListener" to (ClawNotificationListener.instance != null),
+                    "captureGranted" to ScreenCaptureManager.isGranted,
+                    "captureWarm" to ScreenCaptureManager.isWarm(),
                     "uptime" to 0L
                 )))
 
@@ -103,6 +107,7 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
                 // ─── Screenshot ─────────────────────────────
                 uri == "/screenshot" && method == Method.GET -> screenshot(params)
                 uri == "/screenshot/grant" && method == Method.GET -> requestScreenshotGrant()
+                uri == "/screenshot/release" && method == Method.POST -> releaseScreenshot()
 
                 // ─── Notifications ──────────────────────────
                 uri == "/notifications" && method == Method.GET -> getNotifications()
@@ -221,8 +226,10 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             ?: return errorResponse(503, "Accessibility service not enabled")
 
         val req = parseBody(session, TapRequest::class.java) ?: return errorResponse(400, "Invalid request")
-        val success = service.tap(req.x, req.y)
-        return json(ApiResponse(success, mapOf("x" to req.x, "y" to req.y)))
+        val duration = req.duration ?: 50L
+        val async = req.async ?: false
+        val success = service.tap(req.x, req.y, duration, async)
+        return json(ApiResponse(success, mapOf("x" to req.x, "y" to req.y, "duration" to duration, "async" to async)))
     }
 
     private fun swipe(session: IHTTPSession): Response {
@@ -230,7 +237,9 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             ?: return errorResponse(503, "Accessibility service not enabled")
 
         val req = parseBody(session, SwipeRequest::class.java) ?: return errorResponse(400, "Invalid request")
-        val success = service.swipe(req.x1, req.y1, req.x2, req.y2, req.duration)
+        val duration = req.duration ?: 300L
+        val async = req.async ?: false
+        val success = service.swipe(req.x1, req.y1, req.x2, req.y2, duration, async)
         return json(ApiResponse(success))
     }
 
@@ -239,7 +248,9 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             ?: return errorResponse(503, "Accessibility service not enabled")
 
         val req = parseBody(session, TapRequest::class.java) ?: return errorResponse(400, "Invalid request")
-        val success = service.longPress(req.x, req.y)
+        val duration = req.duration ?: 500L
+        val async = req.async ?: false
+        val success = service.longPress(req.x, req.y, duration, async)
         return json(ApiResponse(success))
     }
 
@@ -357,7 +368,46 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
         val formatParam = params["format"]?.lowercase() ?: "jpeg"
         val quality = params["quality"]?.toIntOrNull()?.coerceIn(10, 100) ?: 80
 
-        val bitmap = ScreenCaptureManager.captureScreenshot(context)
+        val scale = params["scale"]?.toFloatOrNull()?.coerceIn(0.1f, 1.0f)
+        var reqWidth = params["width"]?.toIntOrNull()?.takeIf { it > 0 }
+        var reqHeight = params["height"]?.toIntOrNull()?.takeIf { it > 0 }
+        if (scale != null && reqWidth == null && reqHeight == null) {
+            val dims = ScreenCaptureManager.getScreenMetrics(context)
+            reqWidth = (dims.width * scale).toInt().coerceAtLeast(1)
+            reqHeight = (dims.height * scale).toInt().coerceAtLeast(1)
+        }
+
+        if (formatParam == "raw") {
+            return when (val res = ScreenCaptureManager.acquireFrame(context, reqWidth, reqHeight)) {
+                is ScreenCaptureManager.AcquireResult.Frame -> res.lease.use { lease ->
+                    val s = lease.slot
+                    val copy = s.data.copyOf(s.byteLength)
+                    newFixedLengthResponse(
+                        Response.Status.OK,
+                        "application/octet-stream",
+                        ByteArrayInputStream(copy),
+                        copy.size.toLong()
+                    ).apply {
+                        addHeader("Access-Control-Allow-Origin", "*")
+                        addHeader("Cache-Control", "no-cache")
+                        addHeader("X-Frame-Width", s.width.toString())
+                        addHeader("X-Frame-Height", s.height.toString())
+                        addHeader("X-Frame-Stride", s.rowStride.toString())
+                        addHeader("X-Frame-Seq", s.seq.toString())
+                        addHeader("X-Native-Width", s.nativeWidth.toString())
+                        addHeader("X-Native-Height", s.nativeHeight.toString())
+                    }
+                }
+                is ScreenCaptureManager.AcquireResult.NotGranted ->
+                    errorResponse(403, ScreenCaptureManager.lastError ?: "Screenshot not granted")
+                is ScreenCaptureManager.AcquireResult.Error ->
+                    errorResponse(500, res.message)
+                is ScreenCaptureManager.AcquireResult.Unchanged ->
+                    newFixedLengthResponse(Response.Status.NOT_MODIFIED, "text/plain", "")
+            }
+        }
+
+        val bitmap = ScreenCaptureManager.captureScreenshot(context, reqWidth, reqHeight)
             ?: ClawAccessibilityService.instance?.takeScreenshot()
             ?: return errorResponse(500, ScreenCaptureManager.lastError ?: "Capture failed")
 
@@ -388,6 +438,11 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             addHeader("Access-Control-Allow-Origin", "*")
             addHeader("Cache-Control", "no-cache")
         }
+    }
+
+    private fun releaseScreenshot(): Response {
+        ScreenCaptureManager.releaseVirtualDisplay()
+        return json(ApiResponse(true, mapOf("captureWarm" to false)))
     }
 
     private fun requestScreenshotGrant(): Response {

@@ -1,8 +1,6 @@
 package ai.openclaw.companion
 
 import android.app.Application
-import ai.openclaw.companion.service.ClawAccessibilityService
-import ai.openclaw.companion.service.ClawNotificationListener
 
 class ClawApp : Application() {
 
@@ -17,5 +15,7 @@ class ClawApp : Application() {
             private set
 
         const val DEFAULT_PORT = 18790
+        const val DEFAULT_FRAME_PORT = 18791
+        const val DEFAULT_INPUT_PORT = 18792
     }
 }

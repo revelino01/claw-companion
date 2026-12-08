@@ -10,25 +10,83 @@ import android.media.Image
 import android.media.ImageReader
 import android.media.projection.MediaProjection
 import android.media.projection.MediaProjectionManager
+import android.os.Build
 import android.os.Handler
-import android.os.Looper
+import android.os.HandlerThread
+import android.os.Process
 import android.util.DisplayMetrics
-import java.util.concurrent.CountDownLatch
-import java.util.concurrent.TimeUnit
-import java.util.concurrent.atomic.AtomicReference
+import android.view.WindowManager
+import java.io.Closeable
+import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
 
 /**
- * On-demand screen capture manager.
+ * Low-latency warm screen capture manager with idle auto-teardown.
  *
- * **OVERHEATING FIX**: VirtualDisplay + ImageReader are now created per-capture
- * and released immediately after. Previously they were kept alive persistently,
- * which forced the GPU/compositor to mirror the screen continuously,
- * causing constant battery drain and heat even when idle.
- *
- * Trade-off: each /screenshot call has ~300ms setup overhead.
- * Benefit: zero idle power consumption.
+ * Keeps VirtualDisplay + ImageReader alive while frames are actively polled/streamed
+ * (~1-3 ms frame reads, GPU-side downscaling, triple-buffered reused ByteArrays with
+ * zero per-frame Bitmap/JPEG allocations), then automatically tears down the
+ * VirtualDisplay after [idleTimeoutMs] of inactivity so idle battery/heat stays zero.
  */
 object ScreenCaptureManager {
+
+    private const val IMAGE_READER_MAX_IMAGES = 3
+    private const val BUFFER_SLOT_COUNT = 3
+    const val DEFAULT_IDLE_TIMEOUT_MS = 10_000L
+
+    data class ScreenDims(
+        val width: Int,
+        val height: Int,
+        val densityDpi: Int
+    )
+
+    class FrameSlot(val index: Int) {
+        var data: ByteArray = ByteArray(0)
+        var seq: Long = 0L
+        var width: Int = 0
+        var height: Int = 0
+        var nativeWidth: Int = 0
+        var nativeHeight: Int = 0
+        var rowStride: Int = 0
+        var pixelStride: Int = 4
+        var byteLength: Int = 0
+        var timestampNs: Long = 0L
+        var refCount: Int = 0
+    }
+
+    class FrameLease internal constructor(val slot: FrameSlot) : Closeable {
+        private var closed = false
+
+        override fun close() {
+            frameLock.withLock {
+                if (closed) return
+                closed = true
+                if (slot.index >= 0) {
+                    if (slot.refCount > 0) slot.refCount--
+                    if (slot.refCount == 0 && !warmFlag) {
+                        slot.data = ByteArray(0)
+                        slot.byteLength = 0
+                        slot.seq = 0L
+                    }
+                }
+            }
+        }
+    }
+
+    sealed class AcquireResult {
+        class Frame(val lease: FrameLease) : AcquireResult()
+        data class Unchanged(
+            val seq: Long,
+            val width: Int,
+            val height: Int,
+            val nativeWidth: Int,
+            val nativeHeight: Int
+        ) : AcquireResult()
+        object NotGranted : AcquireResult()
+        data class Error(val message: String) : AcquireResult()
+    }
 
     @Volatile
     var mediaProjection: MediaProjection? = null
@@ -42,46 +100,194 @@ object ScreenCaptureManager {
     var lastError: String? = null
         private set
 
-    private val handler = Handler(Looper.getMainLooper())
+    @Volatile
+    private var warmFlag: Boolean = false
 
+    @Volatile
+    var configuredWidth: Int = 0
+        private set
+
+    @Volatile
+    var configuredHeight: Int = 0
+        private set
+
+    @Volatile
+    var idleTimeoutMs: Long = DEFAULT_IDLE_TIMEOUT_MS
+        private set
+
+    @Volatile
     private var vdWidth: Int = 0
+
+    @Volatile
     private var vdHeight: Int = 0
 
-    // Permission result (consumed once)
+    @Volatile
+    private var vdDensityDpi: Int = 0
+
+    @Volatile
+    private var currentNativeWidth: Int = 0
+
+    @Volatile
+    private var currentNativeHeight: Int = 0
+
+    private val lifecycleLock = Any()
+    private val frameLock = ReentrantLock()
+    private val frameReady = frameLock.newCondition()
+    private val seqCounter = AtomicLong(0L)
+
+    private var captureThread: HandlerThread? = null
+    private var captureHandler: Handler? = null
+    private var imageReader: ImageReader? = null
+    private var virtualDisplay: VirtualDisplay? = null
+
+    private val slots = Array(BUFFER_SLOT_COUNT) { FrameSlot(it) }
+    private var latestSlotIndex: Int = -1
+    private var overflowLatest: FrameSlot? = null
+
+    // Permission result (consumed once on API 34+)
     private var pendingResultCode: Int = 0
     private var pendingResultData: Intent? = null
 
+    private val idleReleaseRunnable = Runnable {
+        releaseVirtualDisplay()
+    }
+
+    fun isWarm(): Boolean = warmFlag
+
+    fun latestSeq(): Long = seqCounter.get()
+
+    fun activeWidth(): Int = vdWidth
+
+    fun activeHeight(): Int = vdHeight
+
     fun setPermissionResult(code: Int, data: Intent) {
-        pendingResultCode = code
-        pendingResultData = data
-        isGranted = true
+        synchronized(lifecycleLock) {
+            pendingResultCode = code
+            pendingResultData = data
+            isGranted = true
+            lastError = null
+        }
     }
 
     /**
-     * Create MediaProjection ONCE. The projection itself is lightweight
-     * and safe to keep. Only VirtualDisplay is created per-capture.
+     * Configure default capture dimensions and idle auto-teardown timeout.
+     * Pass 0 for width/height to use native resolution (or preserve aspect ratio
+     * when only one dimension is specified).
      */
-    private fun ensureMediaProjection(context: Context): MediaProjection? {
-        if (mediaProjection != null) return mediaProjection
-        if (pendingResultData == null) {
+    fun configure(width: Int = 0, height: Int = 0, idleTimeoutMs: Long? = null) {
+        synchronized(lifecycleLock) {
+            configuredWidth = width.coerceAtLeast(0)
+            configuredHeight = height.coerceAtLeast(0)
+            if (idleTimeoutMs != null) {
+                this.idleTimeoutMs = idleTimeoutMs.coerceIn(0L, 3_600_000L)
+            }
+        }
+    }
+
+    /**
+     * Query full physical display bounds (including system bars) so capture coordinates
+     * map cleanly to AccessibilityService gesture coordinates across rotations.
+     */
+    fun getScreenMetrics(context: Context): ScreenDims {
+        val wm = context.getSystemService(WindowManager::class.java)
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val bounds = wm.maximumWindowMetrics.bounds
+            ScreenDims(
+                width = bounds.width().coerceAtLeast(1),
+                height = bounds.height().coerceAtLeast(1),
+                densityDpi = context.resources.displayMetrics.densityDpi.coerceAtLeast(1)
+            )
+        } else {
+            val metrics = DisplayMetrics()
+            @Suppress("DEPRECATION")
+            wm.defaultDisplay.getRealMetrics(metrics)
+            ScreenDims(
+                width = metrics.widthPixels.coerceAtLeast(1),
+                height = metrics.heightPixels.coerceAtLeast(1),
+                densityDpi = metrics.densityDpi.coerceAtLeast(1)
+            )
+        }
+    }
+
+    fun resolveTargetSize(dims: ScreenDims, reqWidth: Int?, reqHeight: Int?): Pair<Int, Int> {
+        val w = reqWidth ?: configuredWidth
+        val h = reqHeight ?: configuredHeight
+        return when {
+            w > 0 && h > 0 -> Pair(w.coerceAtMost(dims.width * 2), h.coerceAtMost(dims.height * 2))
+            w > 0 -> {
+                val scaledH = (dims.height.toLong() * w / dims.width).toInt().coerceAtLeast(1)
+                Pair(w, scaledH)
+            }
+            h > 0 -> {
+                val scaledW = (dims.width.toLong() * h / dims.height).toInt().coerceAtLeast(1)
+                Pair(scaledW, h)
+            }
+            else -> Pair(dims.width, dims.height)
+        }
+    }
+
+    private fun ensureCaptureHandlerLocked(): Handler {
+        val existing = captureHandler
+        val thread = captureThread
+        if (existing != null && thread != null && thread.isAlive) {
+            return existing
+        }
+        val newThread = HandlerThread("ClawScreenCapture", Process.THREAD_PRIORITY_URGENT_DISPLAY)
+        newThread.start()
+        val newHandler = Handler(newThread.looper)
+        captureThread = newThread
+        captureHandler = newHandler
+        return newHandler
+    }
+
+    private fun touchIdleTimerLocked() {
+        val handler = captureHandler ?: return
+        handler.removeCallbacks(idleReleaseRunnable)
+        val timeout = idleTimeoutMs
+        if (timeout > 0L) {
+            handler.postDelayed(idleReleaseRunnable, timeout)
+        }
+    }
+
+    fun touchIdleTimer() {
+        synchronized(lifecycleLock) {
+            touchIdleTimerLocked()
+        }
+    }
+
+    /**
+     * Create MediaProjection once. Promotes the foreground service to include
+     * FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION *before* calling getMediaProjection(),
+     * as required on Android 14+ (API 34+).
+     */
+    private fun ensureMediaProjectionLocked(context: Context): MediaProjection? {
+        mediaProjection?.let { return it }
+        val data = pendingResultData ?: run {
             lastError = "No permission result. Call /screenshot/grant first."
             return null
         }
         return try {
+            ClawForegroundService.instance?.updateForegroundServiceTypeForMediaProjection()
             val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
-            val data = pendingResultData!!
-            pendingResultData = null  // Token consumed
+            val code = pendingResultCode
+            pendingResultData = null // Token is single-use on API 34+
 
-            val mp = mpm.getMediaProjection(pendingResultCode, data)
+            val handler = ensureCaptureHandlerLocked()
+            val mp = mpm.getMediaProjection(code, data)
             mp.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
-                    mediaProjection = null
-                    isGranted = false
+                    synchronized(lifecycleLock) {
+                        releaseVirtualDisplayLocked()
+                        mediaProjection = null
+                        isGranted = false
+                    }
+                    frameLock.withLock {
+                        frameReady.signalAll()
+                    }
                 }
             }, handler)
 
             mediaProjection = mp
-            ClawForegroundService.instance?.updateForegroundServiceTypeForMediaProjection()
             mp
         } catch (e: Exception) {
             lastError = "Projection setup failed: ${e.message}"
@@ -90,97 +296,353 @@ object ScreenCaptureManager {
     }
 
     /**
-     * Capture a single screenshot.
-     * Creates VirtualDisplay + ImageReader, captures one frame, then tears down.
+     * Ensures VirtualDisplay + ImageReader are running at (targetW, targetH).
+     * Returns true if freshly created or resized (caller should wait for first frame),
+     * false if already warm at the requested dimensions, or null on failure.
      */
-    fun captureScreenshot(context: Context, width: Int? = null, height: Int? = null): Bitmap? {
+    private fun ensureVirtualDisplay(
+        context: Context,
+        targetW: Int,
+        targetH: Int,
+        dims: ScreenDims
+    ): Boolean? {
+        synchronized(lifecycleLock) {
+            val mp = ensureMediaProjectionLocked(context) ?: return null
+            val handler = ensureCaptureHandlerLocked()
+
+            currentNativeWidth = dims.width
+            currentNativeHeight = dims.height
+
+            val existingVd = virtualDisplay
+            val existingReader = imageReader
+            if (existingVd != null && existingReader != null &&
+                vdWidth == targetW && vdHeight == targetH && vdDensityDpi == dims.densityDpi
+            ) {
+                touchIdleTimerLocked()
+                return false
+            }
+
+            return try {
+                val newReader = ImageReader.newInstance(
+                    targetW,
+                    targetH,
+                    PixelFormat.RGBA_8888,
+                    IMAGE_READER_MAX_IMAGES
+                )
+                newReader.setOnImageAvailableListener({ r -> onImageAvailable(r) }, handler)
+
+                if (existingVd != null) {
+                    try {
+                        existingVd.surface = null
+                        existingVd.resize(targetW, targetH, dims.densityDpi)
+                        existingVd.surface = newReader.surface
+                        try {
+                            existingReader?.setOnImageAvailableListener(null, null)
+                            existingReader?.close()
+                        } catch (_: Exception) {}
+                        imageReader = newReader
+                    } catch (_: Exception) {
+                        // Fallback for OEMs that reject live VirtualDisplay.resize()
+                        try { existingVd.release() } catch (_: Exception) {}
+                        try {
+                            existingReader?.setOnImageAvailableListener(null, null)
+                            existingReader?.close()
+                        } catch (_: Exception) {}
+                        virtualDisplay = mp.createVirtualDisplay(
+                            "AICompanionCapture",
+                            targetW,
+                            targetH,
+                            dims.densityDpi,
+                            DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                            newReader.surface,
+                            null,
+                            handler
+                        )
+                        imageReader = newReader
+                    }
+                } else {
+                    virtualDisplay = mp.createVirtualDisplay(
+                        "AICompanionCapture",
+                        targetW,
+                        targetH,
+                        dims.densityDpi,
+                        DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
+                        newReader.surface,
+                        null,
+                        handler
+                    )
+                    imageReader = newReader
+                }
+
+                vdWidth = targetW
+                vdHeight = targetH
+                vdDensityDpi = dims.densityDpi
+                warmFlag = true
+
+                frameLock.withLock {
+                    latestSlotIndex = -1
+                    overflowLatest = null
+                }
+
+                touchIdleTimerLocked()
+                true
+            } catch (e: Exception) {
+                lastError = "VirtualDisplay setup failed: ${e.message}"
+                releaseVirtualDisplayLocked()
+                null
+            }
+        }
+    }
+
+    private fun onImageAvailable(reader: ImageReader) {
+        val img: Image = try {
+            reader.acquireLatestImage()
+        } catch (_: Exception) {
+            null
+        } ?: return
+
+        try {
+            val plane = img.planes[0]
+            val buf = plane.buffer
+            val w = img.width
+            val h = img.height
+            val rowStride = plane.rowStride
+            val pixelStride = plane.pixelStride
+            val totalBytes = rowStride * h
+            val tsNs = img.timestamp
+            val natW = currentNativeWidth.coerceAtLeast(w)
+            val natH = currentNativeHeight.coerceAtLeast(h)
+
+            if (totalBytes <= 0) return
+
+            val targetSlot = frameLock.withLock {
+                if (!warmFlag) return
+                var chosen: FrameSlot? = null
+                for (s in slots) {
+                    if (s.index != latestSlotIndex && s.refCount == 0) {
+                        chosen = s
+                        break
+                    }
+                }
+                if (chosen == null) {
+                    FrameSlot(-1)
+                } else {
+                    chosen.refCount = 1 // Pin during copy
+                    chosen
+                }
+            }
+
+            try {
+                if (targetSlot.data.size < totalBytes) {
+                    targetSlot.data = ByteArray(totalBytes)
+                }
+                buf.rewind()
+                val avail = minOf(buf.remaining(), totalBytes)
+                buf.get(targetSlot.data, 0, avail)
+                if (avail < totalBytes) {
+                    // Some GPU drivers omit trailing row padding on the final scanline;
+                    // pad to rowStride * h so clients can safely reshape(h, rowStride / 4, 4).
+                    targetSlot.data.fill(0.toByte(), avail, totalBytes)
+                }
+
+                val nextSeq = seqCounter.incrementAndGet()
+                targetSlot.seq = nextSeq
+                targetSlot.width = w
+                targetSlot.height = h
+                targetSlot.nativeWidth = natW
+                targetSlot.nativeHeight = natH
+                targetSlot.rowStride = rowStride
+                targetSlot.pixelStride = pixelStride
+                targetSlot.byteLength = totalBytes
+                targetSlot.timestampNs = tsNs
+
+                frameLock.withLock {
+                    if (!warmFlag) {
+                        if (targetSlot.index >= 0) {
+                            targetSlot.refCount = 0
+                            targetSlot.data = ByteArray(0)
+                            targetSlot.byteLength = 0
+                            targetSlot.seq = 0L
+                        }
+                        return
+                    }
+                    if (targetSlot.index >= 0) {
+                        targetSlot.refCount = 0
+                        latestSlotIndex = targetSlot.index
+                        overflowLatest = null
+                    } else {
+                        overflowLatest = targetSlot
+                    }
+                    frameReady.signalAll()
+                }
+            } catch (_: Exception) {
+                frameLock.withLock {
+                    if (targetSlot.index >= 0 && targetSlot.refCount > 0) {
+                        targetSlot.refCount = 0
+                    }
+                }
+            }
+        } finally {
+            try {
+                img.close()
+            } catch (_: Exception) {}
+        }
+    }
+
+    /**
+     * Acquire a zero-copy [FrameLease] to the latest RGBA_8888 frame.
+     * Caller MUST close the returned lease (e.g. via `.use { ... }`).
+     *
+     * @param afterSeq If > 0, only returns a frame when `frame.seq > afterSeq`; otherwise
+     *                 waits up to [waitTimeoutMs] and returns [AcquireResult.Unchanged].
+     *                 Pass 0 to return the cached frame immediately even if static.
+     */
+    fun acquireFrame(
+        context: Context,
+        width: Int? = null,
+        height: Int? = null,
+        afterSeq: Long = 0L,
+        waitTimeoutMs: Long = 0L,
+        firstFrameTimeoutMs: Long = 3000L
+    ): AcquireResult {
         if (!isGranted) {
             lastError = "Screen capture permission not granted. Restart the service in the app to enable."
-            return null
+            return AcquireResult.NotGranted
         }
-        val mp = ensureMediaProjection(context) ?: return null
 
-        val metrics = DisplayMetrics()
-        @Suppress("DEPRECATION")
-        context.getSystemService(android.view.WindowManager::class.java)
-            .defaultDisplay.getMetrics(metrics)
-        val w = width ?: metrics.widthPixels
-        val h = height ?: metrics.heightPixels
-        vdWidth = w
-        vdHeight = h
+        val dims = getScreenMetrics(context)
+        val (targetW, targetH) = resolveTargetSize(dims, width, height)
+        val wasCold = ensureVirtualDisplay(context, targetW, targetH, dims)
+            ?: return AcquireResult.Error(lastError ?: "Capture setup failed")
 
-        var imageReader: ImageReader? = null
-        var virtualDisplay: VirtualDisplay? = null
-        var capturedImage: Image? = null
-        val captureLatch = CountDownLatch(1)
+        val effectiveWaitMs = if (wasCold) maxOf(waitTimeoutMs, firstFrameTimeoutMs) else waitTimeoutMs
+        val deadlineNs = System.nanoTime() + effectiveWaitMs * 1_000_000L
 
-        return try {
-            imageReader = ImageReader.newInstance(w, h, PixelFormat.RGBA_8888, 1)
-
-            imageReader.setOnImageAvailableListener({ reader ->
-                try {
-                    capturedImage = reader.acquireLatestImage()
-                } finally {
-                    captureLatch.countDown()
+        frameLock.withLock {
+            while (true) {
+                if (!isGranted) {
+                    return AcquireResult.NotGranted
                 }
-            }, handler)
+                if (!warmFlag) {
+                    return AcquireResult.Error("Capture released")
+                }
 
-            virtualDisplay = mp.createVirtualDisplay(
-                "AICompanionCapture",
-                w, h, metrics.densityDpi,
-                DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
-                imageReader.surface,
-                null,  // No callback needed — we release manually
-                handler
-            )
+                val cur = overflowLatest ?: if (latestSlotIndex >= 0) slots[latestSlotIndex] else null
+                val matchesDims = cur != null && cur.width == targetW && cur.height == targetH
 
-            // Wait for frame (max 3 seconds)
-            captureLatch.await(3, TimeUnit.SECONDS)
+                if (matchesDims && cur != null) {
+                    if (afterSeq == 0L || cur.seq > afterSeq) {
+                        if (cur.index >= 0) cur.refCount++
+                        return AcquireResult.Frame(FrameLease(cur))
+                    }
+                    if (effectiveWaitMs <= 0L) {
+                        return AcquireResult.Unchanged(
+                            cur.seq, cur.width, cur.height, cur.nativeWidth, cur.nativeHeight
+                        )
+                    }
+                }
 
-            val img = capturedImage
-            if (img == null) {
-                lastError = "No frame captured within timeout"
-                return null
+                val remNs = deadlineNs - System.nanoTime()
+                if (remNs <= 0L) {
+                    return if (matchesDims && cur != null) {
+                        AcquireResult.Unchanged(
+                            cur.seq, cur.width, cur.height, cur.nativeWidth, cur.nativeHeight
+                        )
+                    } else {
+                        lastError = "No frame captured within timeout"
+                        AcquireResult.Error(lastError!!)
+                    }
+                }
+
+                try {
+                    frameReady.awaitNanos(remNs)
+                } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    return AcquireResult.Error("Interrupted")
+                }
             }
+        }
+    }
 
-            // Convert Image to Bitmap
-            val planes = img.planes
-            val buffer = planes[0].buffer
-            val pixelStride = planes[0].pixelStride
-            val rowStride = planes[0].rowStride
-            val rowPadding = rowStride - pixelStride * w
-
-            val bitmapWidth = w + rowPadding / pixelStride
-            val rawBitmap = Bitmap.createBitmap(bitmapWidth, h, Bitmap.Config.ARGB_8888)
-            rawBitmap.copyPixelsFromBuffer(buffer)
-
-            val result = if (rowPadding > 0) {
-                val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, w, h)
-                rawBitmap.recycle()
-                cropped
-            } else {
-                rawBitmap
+    /**
+     * Backwards-compatible Bitmap capture for HTTP /screenshot (now backed by warm capture).
+     */
+    fun captureScreenshot(context: Context, width: Int? = null, height: Int? = null): Bitmap? {
+        return when (val res = acquireFrame(context, width, height, afterSeq = 0L, waitTimeoutMs = 0L)) {
+            is AcquireResult.Frame -> res.lease.use { lease ->
+                val s = lease.slot
+                val rowPadding = s.rowStride - s.pixelStride * s.width
+                val bitmapWidth = s.width + rowPadding / s.pixelStride
+                val rawBitmap = Bitmap.createBitmap(bitmapWidth, s.height, Bitmap.Config.ARGB_8888)
+                rawBitmap.copyPixelsFromBuffer(ByteBuffer.wrap(s.data, 0, s.byteLength))
+                if (rowPadding > 0) {
+                    val cropped = Bitmap.createBitmap(rawBitmap, 0, 0, s.width, s.height)
+                    rawBitmap.recycle()
+                    cropped
+                } else {
+                    rawBitmap
+                }
             }
+            is AcquireResult.NotGranted -> null
+            is AcquireResult.Error -> null
+            is AcquireResult.Unchanged -> null
+        }
+    }
 
-            result
-        } catch (e: Exception) {
-            lastError = "Capture failed: ${e.message}"
-            null
-        } finally {
-            capturedImage?.close()
-            virtualDisplay?.release()
+    /**
+     * Tear down only VirtualDisplay + ImageReader + cached frame buffers (keeps MediaProjection
+     * alive so future captures resume without re-prompting the user).
+     */
+    fun releaseVirtualDisplay() {
+        synchronized(lifecycleLock) {
+            releaseVirtualDisplayLocked()
+        }
+        frameLock.withLock {
+            frameReady.signalAll()
+        }
+    }
+
+    private fun releaseVirtualDisplayLocked() {
+        captureHandler?.removeCallbacks(idleReleaseRunnable)
+        warmFlag = false
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        try {
+            imageReader?.setOnImageAvailableListener(null, null)
             imageReader?.close()
-            // Don't stop mediaProjection here — keep it for next capture
+        } catch (_: Exception) {}
+        imageReader = null
+        vdWidth = 0
+        vdHeight = 0
+        vdDensityDpi = 0
+
+        frameLock.withLock {
+            latestSlotIndex = -1
+            overflowLatest = null
+            for (s in slots) {
+                if (s.refCount == 0) {
+                    s.data = ByteArray(0)
+                    s.byteLength = 0
+                    s.seq = 0L
+                }
+            }
         }
     }
 
     fun releaseProjection() {
-        try {
-            mediaProjection?.stop()
-        } catch (_: Exception) {}
-        mediaProjection = null
-        pendingResultData = null
-        pendingResultCode = 0
-        isGranted = false
+        synchronized(lifecycleLock) {
+            releaseVirtualDisplayLocked()
+            try { mediaProjection?.stop() } catch (_: Exception) {}
+            mediaProjection = null
+            pendingResultData = null
+            pendingResultCode = 0
+            isGranted = false
+            try { captureThread?.quitSafely() } catch (_: Exception) {}
+            captureThread = null
+            captureHandler = null
+        }
+        frameLock.withLock {
+            frameReady.signalAll()
+        }
     }
 }

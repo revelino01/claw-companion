@@ -168,7 +168,13 @@ class MainActivity : AppCompatActivity() {
             statusText.setTextColor(getColor(R.color.status_running))
             statusDot.setBackgroundResource(R.drawable.status_dot_running)
             statusAccentBar.setBackgroundColor(getColor(R.color.status_running))
-            addressText.text = "http://localhost:${ClawForegroundService.actualPort}"
+            val fp = ClawForegroundService.actualFramePort
+            val ip = ClawForegroundService.actualInputPort
+            addressText.text = if (fp > 0 && ip > 0) {
+                "http://localhost:${ClawForegroundService.actualPort}  •  frame :$fp  •  input :$ip"
+            } else {
+                "http://localhost:${ClawForegroundService.actualPort}"
+            }
             toggleServiceBtn.text = "Stop"
             toggleServiceBtn.setIconResource(android.R.drawable.ic_media_pause)
             toggleServiceBtn.backgroundTintList = ColorStateList.valueOf(getColor(R.color.status_stopped))

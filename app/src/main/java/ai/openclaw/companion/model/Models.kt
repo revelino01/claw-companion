@@ -26,9 +26,9 @@ data class TreeNode(
  * API request/response models
  */
 
-data class TapRequest(val x: Int, val y: Int)
+data class TapRequest(val x: Int, val y: Int, val duration: Long? = null, val async: Boolean? = null)
 
-data class SwipeRequest(val x1: Int, val y1: Int, val x2: Int, val y2: Int, val duration: Long = 300)
+data class SwipeRequest(val x1: Int, val y1: Int, val x2: Int, val y2: Int, val duration: Long? = null, val async: Boolean? = null)
 
 data class TypeRequest(val text: String, val viewId: String? = null)
 

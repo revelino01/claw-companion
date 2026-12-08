@@ -46,7 +46,16 @@ class ClawAccessibilityService : AccessibilityService() {
         // No-op
     }
 
+    // Continuous gesture state (touchDown -> touchMove -> touchUp)
+    private val strokeLock = Any()
+    private var activeStroke: GestureDescription.StrokeDescription? = null
+    private var activeStrokeX: Float = 0f
+    private var activeStrokeY: Float = 0f
+
     override fun onDestroy() {
+        synchronized(strokeLock) {
+            activeStroke = null
+        }
         instance = null
         super.onDestroy()
     }
@@ -195,44 +204,154 @@ class ClawAccessibilityService : AccessibilityService() {
 
     // ─── Gestures ─────────────────────────────────────────────
 
-    fun tap(x: Int, y: Int, duration: Long = 50): Boolean {
+    fun tap(x: Int, y: Int, duration: Long = 50, async: Boolean = false): Boolean {
         if (x < 0 || y < 0) return false
+        val safeDur = duration.coerceIn(1L, 60_000L)
         return try {
             val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
+                .addStroke(GestureDescription.StrokeDescription(path, 0, safeDur))
                 .build()
-            dispatchGestureInternal(gesture, duration)
+            dispatchGestureInternal(gesture, safeDur, async)
         } catch (_: Exception) {
             false
         }
     }
 
-    fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, duration: Long = 300): Boolean {
+    fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, duration: Long = 300, async: Boolean = false): Boolean {
+        if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) return false
+        val safeDur = duration.coerceIn(1L, 60_000L)
         return try {
             val path = Path().apply {
                 moveTo(x1.toFloat(), y1.toFloat())
                 lineTo(x2.toFloat(), y2.toFloat())
             }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
+                .addStroke(GestureDescription.StrokeDescription(path, 0, safeDur))
                 .build()
-            dispatchGestureInternal(gesture, duration)
+            dispatchGestureInternal(gesture, safeDur, async)
         } catch (_: Exception) {
             false
         }
     }
 
-    fun longPress(x: Int, y: Int, duration: Long = 500): Boolean {
+    fun longPress(x: Int, y: Int, duration: Long = 500, async: Boolean = false): Boolean {
         if (x < 0 || y < 0) return false
+        val safeDur = duration.coerceIn(1L, 60_000L)
         return try {
             val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
             val gesture = GestureDescription.Builder()
-                .addStroke(GestureDescription.StrokeDescription(path, 0, duration))
+                .addStroke(GestureDescription.StrokeDescription(path, 0, safeDur))
                 .build()
-            dispatchGestureInternal(gesture, duration)
+            dispatchGestureInternal(gesture, safeDur, async)
         } catch (_: Exception) {
             false
+        }
+    }
+
+    fun multiTap(points: List<Pair<Int, Int>>, duration: Long = 25, async: Boolean = true): Boolean {
+        if (points.isEmpty()) return false
+        val safeDur = duration.coerceIn(1L, 60_000L)
+        val maxStrokes = GestureDescription.getMaxStrokeCount().coerceAtLeast(1)
+        return try {
+            val builder = GestureDescription.Builder()
+            var added = 0
+            for ((px, py) in points) {
+                if (added >= maxStrokes) break
+                if (px < 0 || py < 0) continue
+                val path = Path().apply { moveTo(px.toFloat(), py.toFloat()) }
+                builder.addStroke(GestureDescription.StrokeDescription(path, 0, safeDur))
+                added++
+            }
+            if (added == 0) return false
+            dispatchGestureInternal(builder.build(), safeDur, async)
+        } catch (_: Exception) {
+            false
+        }
+    }
+
+    fun touchDown(x: Int, y: Int, stepDuration: Long = 50, async: Boolean = true): Boolean {
+        if (x < 0 || y < 0) return false
+        val safeDur = stepDuration.coerceIn(1L, 60_000L)
+        synchronized(strokeLock) {
+            return try {
+                val fx = x.toFloat()
+                val fy = y.toFloat()
+                val path = Path().apply { moveTo(fx, fy) }
+                val stroke = GestureDescription.StrokeDescription(path, 0, safeDur, true)
+                val gesture = GestureDescription.Builder().addStroke(stroke).build()
+                val ok = dispatchGestureInternal(gesture, safeDur, async)
+                if (ok) {
+                    activeStroke = stroke
+                    activeStrokeX = fx
+                    activeStrokeY = fy
+                } else {
+                    activeStroke = null
+                }
+                ok
+            } catch (_: Exception) {
+                activeStroke = null
+                false
+            }
+        }
+    }
+
+    fun touchMove(x: Int, y: Int, stepDuration: Long = 50, async: Boolean = true): Boolean {
+        if (x < 0 || y < 0) return false
+        val safeDur = stepDuration.coerceIn(1L, 60_000L)
+        synchronized(strokeLock) {
+            val prev = activeStroke ?: return touchDown(x, y, safeDur, async)
+            return try {
+                val fx = x.toFloat()
+                val fy = y.toFloat()
+                val path = Path().apply {
+                    moveTo(activeStrokeX, activeStrokeY)
+                    if (fx != activeStrokeX || fy != activeStrokeY) {
+                        lineTo(fx, fy)
+                    }
+                }
+                val next = prev.continueStroke(path, 0, safeDur, true)
+                val gesture = GestureDescription.Builder().addStroke(next).build()
+                val ok = dispatchGestureInternal(gesture, safeDur, async)
+                if (ok) {
+                    activeStroke = next
+                    activeStrokeX = fx
+                    activeStrokeY = fy
+                } else {
+                    activeStroke = null
+                }
+                ok
+            } catch (_: Exception) {
+                activeStroke = null
+                touchDown(x, y, safeDur, async)
+            }
+        }
+    }
+
+    fun touchUp(x: Int, y: Int, stepDuration: Long = 10, async: Boolean = true): Boolean {
+        if (x < 0 || y < 0) return false
+        val safeDur = stepDuration.coerceIn(1L, 60_000L)
+        synchronized(strokeLock) {
+            val prev = activeStroke
+            activeStroke = null
+            if (prev == null) {
+                return tap(x, y, safeDur, async)
+            }
+            return try {
+                val fx = x.toFloat()
+                val fy = y.toFloat()
+                val path = Path().apply {
+                    moveTo(activeStrokeX, activeStrokeY)
+                    if (fx != activeStrokeX || fy != activeStrokeY) {
+                        lineTo(fx, fy)
+                    }
+                }
+                val endStroke = prev.continueStroke(path, 0, safeDur, false)
+                val gesture = GestureDescription.Builder().addStroke(endStroke).build()
+                dispatchGestureInternal(gesture, safeDur, async)
+            } catch (_: Exception) {
+                false
+            }
         }
     }
 
@@ -360,11 +479,14 @@ class ClawAccessibilityService : AccessibilityService() {
 
     // ─── Internal ──────────────────────────────────────────────
 
-    private fun dispatchGestureInternal(gesture: GestureDescription, duration: Long): Boolean {
+    private fun dispatchGestureInternal(gesture: GestureDescription, duration: Long, async: Boolean = false): Boolean {
+        if (async) {
+            return dispatchGesture(gesture, null, null)
+        }
         var dispatched = false
         val latch = CountDownLatch(1)
         val waitTimeout = (duration + 1000).coerceAtLeast(2000)
-        dispatchGesture(gesture, object : GestureResultCallback() {
+        val accepted = dispatchGesture(gesture, object : GestureResultCallback() {
             override fun onCompleted(gestureDescription: GestureDescription?) {
                 dispatched = true
                 latch.countDown()
@@ -374,6 +496,7 @@ class ClawAccessibilityService : AccessibilityService() {
                 latch.countDown()
             }
         }, null)
+        if (!accepted) return false
         latch.await(waitTimeout, TimeUnit.MILLISECONDS)
         return dispatched
     }

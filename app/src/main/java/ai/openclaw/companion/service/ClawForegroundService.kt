@@ -12,6 +12,8 @@ import ai.openclaw.companion.ClawApp
 import ai.openclaw.companion.MainActivity
 import ai.openclaw.companion.R
 import ai.openclaw.companion.server.ClawHttpServer
+import ai.openclaw.companion.server.FrameStreamServer
+import ai.openclaw.companion.server.InputControlServer
 
 class ClawForegroundService : Service() {
 
@@ -27,6 +29,14 @@ class ClawForegroundService : Service() {
 
         @Volatile
         var actualPort: Int = ClawApp.DEFAULT_PORT
+            private set
+
+        @Volatile
+        var actualFramePort: Int = 0
+            private set
+
+        @Volatile
+        var actualInputPort: Int = 0
             private set
 
         @Volatile
@@ -59,6 +69,8 @@ class ClawForegroundService : Service() {
     }
 
     private var server: ClawHttpServer? = null
+    private var frameServer: FrameStreamServer? = null
+    private var inputServer: InputControlServer? = null
     private var wakeLock: PowerManager.WakeLock? = null
 
     override fun onCreate() {
@@ -124,18 +136,58 @@ class ClawForegroundService : Service() {
             server = ClawHttpServer(ClawApp.DEFAULT_PORT, this)
             server?.start()
             actualPort = ClawApp.DEFAULT_PORT
-            running = true
-            notifyStateChanged(true)
         } catch (e: Exception) {
-            // Port might be in use, try alternative
+            // Port might be in use, try alternative that does not collide with binary ports
             try {
-                server = ClawHttpServer(ClawApp.DEFAULT_PORT + 1, this)
+                val fallback = ClawApp.DEFAULT_PORT + 3
+                server = ClawHttpServer(fallback, this)
                 server?.start()
-                actualPort = ClawApp.DEFAULT_PORT + 1
-                running = true
-                notifyStateChanged(true)
+                actualPort = fallback
             } catch (e2: Exception) {
                 stopForegroundService()
+                return
+            }
+        }
+
+        // Start parallel binary TCP servers (dedicated frame stream + input channel)
+        startBinaryServers()
+
+        running = true
+        notifyStateChanged(true)
+    }
+
+    private fun startBinaryServers() {
+        try {
+            val fs = FrameStreamServer(ClawApp.DEFAULT_FRAME_PORT, this)
+            fs.start()
+            frameServer = fs
+            actualFramePort = fs.listeningPort
+        } catch (_: Exception) {
+            try {
+                val fs = FrameStreamServer(ClawApp.DEFAULT_FRAME_PORT + 10, this)
+                fs.start()
+                frameServer = fs
+                actualFramePort = fs.listeningPort
+            } catch (_: Exception) {
+                frameServer = null
+                actualFramePort = 0
+            }
+        }
+
+        try {
+            val ins = InputControlServer(ClawApp.DEFAULT_INPUT_PORT)
+            ins.start()
+            inputServer = ins
+            actualInputPort = ins.listeningPort
+        } catch (_: Exception) {
+            try {
+                val ins = InputControlServer(ClawApp.DEFAULT_INPUT_PORT + 10)
+                ins.start()
+                inputServer = ins
+                actualInputPort = ins.listeningPort
+            } catch (_: Exception) {
+                inputServer = null
+                actualInputPort = 0
             }
         }
     }
@@ -162,8 +214,15 @@ class ClawForegroundService : Service() {
                 stopForeground(true)
             }
         } catch (_: Exception) {}
+        frameServer?.stop()
+        frameServer = null
+        actualFramePort = 0
+        inputServer?.stop()
+        inputServer = null
+        actualInputPort = 0
         server?.stop()
         server = null
+        ScreenCaptureManager.releaseVirtualDisplay()
         try {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()
