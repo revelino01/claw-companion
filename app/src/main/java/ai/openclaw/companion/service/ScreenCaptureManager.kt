@@ -340,6 +340,7 @@ object ScreenCaptureManager {
                     frameLock.withLock {
                         frameReady.signalAll()
                     }
+                    ClawForegroundService.notifyStateChanged(ClawForegroundService.isRunning())
                 }
             }, handler)
 
@@ -350,6 +351,7 @@ object ScreenCaptureManager {
             mediaProjection = null
             isGranted = false
             lastError = "Projection setup failed: ${e.message}"
+            ClawForegroundService.notifyStateChanged(ClawForegroundService.isRunning())
             null
         }
     }
@@ -469,6 +471,7 @@ object ScreenCaptureManager {
                 try { mediaProjection?.stop() } catch (_: Exception) {}
                 mediaProjection = null
                 isGranted = false
+                ClawForegroundService.notifyStateChanged(ClawForegroundService.isRunning())
                 null
             } catch (e: Exception) {
                 try { unownedReader?.close() } catch (_: Exception) {}

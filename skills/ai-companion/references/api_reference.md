@@ -7,7 +7,7 @@ Base URL: `http://127.0.0.1:18790` (or `http://localhost:18790`)
 ## 1. System & Health
 
 ### `GET /` or `GET /health`
-Returns runtime status and active subsystems.
+Returns runtime status, active ports (HTTP + parallel binary servers), and subsystems.
 - **Response**:
   ```json
   {
@@ -15,9 +15,13 @@ Returns runtime status and active subsystems.
     "data": {
       "status": "running",
       "port": 18790,
+      "framePort": 18791,
+      "inputPort": 18792,
       "accessibility": true,
       "notificationListener": true,
-      "uptime": 0
+      "captureGranted": true,
+      "captureWarm": false,
+      "uptime": 42
     }
   }
   ```
@@ -101,8 +105,10 @@ Directly triggers an accessibility click action on a matched node (or taps scree
 Simulates a touch tap at screen coordinates.
 - **Request Body**:
   ```json
-  { "x": 540, "y": 1200 }
+  { "x": 540, "y": 1200, "duration": 50, "async": false }
   ```
+  - `duration` (int ms, optional, default `50`): Touch hold duration (clamped to `1..60000`).
+  - `async` (bool, optional, default `false`): If `true`, dispatches fire-and-forget without waiting for gesture completion.
 
 ### `POST /swipe`
 Simulates a finger drag from `(x1, y1)` to `(x2, y2)`.
@@ -113,7 +119,8 @@ Simulates a finger drag from `(x1, y1)` to `(x2, y2)`.
     "y1": 1800,
     "x2": 540,
     "y2": 600,
-    "duration": 300
+    "duration": 300,
+    "async": false
   }
   ```
 
@@ -121,7 +128,7 @@ Simulates a finger drag from `(x1, y1)` to `(x2, y2)`.
 Long press at coordinates.
 - **Request Body**:
   ```json
-  { "x": 540, "y": 1200, "duration": 800 }
+  { "x": 540, "y": 1200, "duration": 500, "async": false }
   ```
 
 ### `POST /scroll`
@@ -169,14 +176,19 @@ Launches an application by package name, opens a deep-link URI, or starts an act
   ```
 
 ### `GET /screenshot`
-Captures raw screen pixels.
+Captures screen pixels from the warm `MediaProjection` pipeline (GPU-side downscaling, automatic idle pause after 10 s via `VirtualDisplay.setSurface(null)`).
 - **Query Parameters**:
-  - `format`: `"jpeg"` (default), `"png"`, or `"webp"`
-  - `quality`: `1` to `100` (default `80`)
-- **Response**: Binary image bytes with appropriate `Content-Type`.
+  - `format`: `"jpeg"` (default), `"png"`, `"webp"`, or `"raw"` (`application/octet-stream` `RGBA_8888`)
+  - `quality`: `10` to `100` (default `80`; ignored for `png` and `raw`)
+  - `width` / `height` (int, optional): Target capture dimensions (set one to preserve aspect ratio; clamped to native max dimension)
+  - `scale` (float `0.1`–`1.0`, optional): Uniform downscale factor when `width` and `height` are omitted
+- **Response**: Binary image bytes with appropriate `Content-Type`. When `format=raw`, includes headers `X-Frame-Width`, `X-Frame-Height`, `X-Frame-Stride`, `X-Frame-Seq`, `X-Native-Width`, `X-Native-Height`.
 
 ### `GET /screenshot/grant`
 Launches the companion app on-screen to trigger the Android MediaProjection consent prompt if screen capture permission is inactive.
+
+### `POST /screenshot/release`
+Immediately pauses screen mirroring (`VirtualDisplay.setSurface(null)`) and frees cached frame buffers while keeping the `MediaProjection` session alive for Android 14+ resume.
 
 ---
 
@@ -209,3 +221,47 @@ Clears all non-ongoing notifications.
 
 ### `GET /packages`
 - `?q=query&limit=100`
+
+### `GET` / `POST` / `DELETE /settings/{system|secure|global}`
+Read, write, or clear Android settings entries (`system` requires **Modify system settings** / `WRITE_SETTINGS`; `secure` and `global` require `WRITE_SECURE_SETTINGS` granted via ADB).
+- **GET**: `?key=name` (single entry) or `?prefix=foo` (list entries)
+- **POST**: `{"key": "name", "value": "val", "type": "string|int|float"}` (`type` defaults to `"string"`)
+- **DELETE**: JSON body `{"key": "name"}` or query `?key=name`
+
+---
+
+## 6. Low-Latency Parallel Binary TCP Servers
+
+For high-FPS loops (e.g., from Termux), the companion runs two separate loopback binary TCP servers (`TCP_NODELAY`, big-endian / Python `struct` `!`) so frame transfers never head-of-line block input commands. See `scripts/fast_client.py` for a zero-dependency Python client and benchmark (`python fast_client.py bench --width 540 --seconds 5`).
+
+### Frame Stream Server (`127.0.0.1:18791`)
+Every response begins with a fixed **36-byte** header (`!BBHHHHHIIQQ`):
+`status:u8, format:u8, width:u16, height:u16, nativeWidth:u16, nativeHeight:u16, flags:u16, rowStride:u32, payloadLen:u32, seq:u64, timestampNs:u64`
+followed by `payloadLen` raw `RGBA_8888` bytes (`0` when `status != 0`).
+- `status`: `0` = OK, `1` = UNCHANGED, `2` = NOT_GRANTED, `3` = ERROR
+- `flags`: bit 0 = `granted`, bit 1 = `warm`
+
+| Opcode | Name | Request Payload |
+| :--- | :--- | :--- |
+| `0x01` | `GET_FRAME` | `afterSeq:u64, waitMs:u16` |
+| `0x02` | `GET_ROI` | `afterSeq:u64, waitMs:u16, x:u16, y:u16, w:u16, h:u16` |
+| `0x03` | `CONFIGURE` | `width:u16, height:u16, idleTimeoutMs:u32` (`0xFFFFFFFF` = unchanged, `0` = no auto-pause) |
+| `0x04` | `START_PUSH` | `maxFps:u16` (`0` = uncapped; streams until `STOP_PUSH` or close) |
+| `0x05` | `RELEASE` | *(none)* — pauses `VirtualDisplay` immediately |
+| `0x06` | `INFO` | *(none)* — returns dimensions, flags, and latest `seq` |
+| `0x07` | `STOP_PUSH` | *(none)* — exits push loop |
+
+### Input Control Server (`127.0.0.1:18792`)
+Commands take `flags:u8` (`0x01` = `FLAG_ASYNC`, `0x02` = `FLAG_NO_ACK`). Unless `FLAG_NO_ACK` is set, responds with 2 bytes `[opcode:u8, status:u8]` (`0` = OK, `1` = FAILED, `2` = NO_ACCESSIBILITY, `3` = BAD_CMD).
+
+| Opcode | Name | Request Payload |
+| :--- | :--- | :--- |
+| `0x01` | `TAP` | `flags:u8, x:u16, y:u16, durMs:u16` |
+| `0x02` | `SWIPE` | `flags:u8, x1:u16, y1:u16, x2:u16, y2:u16, durMs:u16` |
+| `0x03` | `LONG_PRESS` | `flags:u8, x:u16, y:u16, durMs:u16` |
+| `0x04` | `MULTI_TAP` | `flags:u8, durMs:u16, count:u8, (x:u16, y:u16) * count` |
+| `0x05` | `TOUCH_DOWN` | `flags:u8, x:u16, y:u16, durMs:u16` |
+| `0x06` | `TOUCH_MOVE` | `flags:u8, x:u16, y:u16, durMs:u16` |
+| `0x07` | `TOUCH_UP` | `flags:u8, x:u16, y:u16, durMs:u16` |
+| `0x08` | `KEY` | `flags:u8, keyCode:u8` (`1=back, 2=home, 3=recents, 4=notifications, 5=quick_settings, 6=power`) |
+| `0x09` | `PING` | *(none)* — returns `[0x09, 0x00]` |
