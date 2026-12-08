@@ -204,8 +204,15 @@ class ClawAccessibilityService : AccessibilityService() {
 
     // ─── Gestures ─────────────────────────────────────────────
 
+    private fun clearActiveStroke() {
+        synchronized(strokeLock) {
+            activeStroke = null
+        }
+    }
+
     fun tap(x: Int, y: Int, duration: Long = 50, async: Boolean = false): Boolean {
         if (x < 0 || y < 0) return false
+        clearActiveStroke()
         val safeDur = duration.coerceIn(1L, 60_000L)
         return try {
             val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
@@ -220,6 +227,7 @@ class ClawAccessibilityService : AccessibilityService() {
 
     fun swipe(x1: Int, y1: Int, x2: Int, y2: Int, duration: Long = 300, async: Boolean = false): Boolean {
         if (x1 < 0 || y1 < 0 || x2 < 0 || y2 < 0) return false
+        clearActiveStroke()
         val safeDur = duration.coerceIn(1L, 60_000L)
         return try {
             val path = Path().apply {
@@ -237,6 +245,7 @@ class ClawAccessibilityService : AccessibilityService() {
 
     fun longPress(x: Int, y: Int, duration: Long = 500, async: Boolean = false): Boolean {
         if (x < 0 || y < 0) return false
+        clearActiveStroke()
         val safeDur = duration.coerceIn(1L, 60_000L)
         return try {
             val path = Path().apply { moveTo(x.toFloat(), y.toFloat()) }
@@ -251,6 +260,7 @@ class ClawAccessibilityService : AccessibilityService() {
 
     fun multiTap(points: List<Pair<Int, Int>>, duration: Long = 25, async: Boolean = true): Boolean {
         if (points.isEmpty()) return false
+        clearActiveStroke()
         val safeDur = duration.coerceIn(1L, 60_000L)
         val maxStrokes = GestureDescription.getMaxStrokeCount().coerceAtLeast(1)
         return try {

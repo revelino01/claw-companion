@@ -26,11 +26,15 @@ import java.io.ByteArrayOutputStream
 import java.io.ByteArrayInputStream
 import java.io.IOException
 import java.io.OutputStream
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicReference
 
 class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0.0.1", port) {
 
     private val gson = Gson()
     private val mainHandler = Handler(Looper.getMainLooper())
+    private val startedAtMs = System.currentTimeMillis()
 
     init {
         // High-performance: store temporary POST request bodies in memory to avoid flash storage I/O
@@ -67,9 +71,9 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
 
         val uri = session.uri ?: return errorResponse(400, "No URI")
         val method = session.method
-        val params = parseParams(session)
 
         return try {
+            val params = parseParams(session)
             when {
                 // ─── Health ─────────────────────────────────
                 uri == "/" || uri == "/health" -> json(ApiResponse(true, mapOf(
@@ -81,7 +85,7 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
                     "notificationListener" to (ClawNotificationListener.instance != null),
                     "captureGranted" to ScreenCaptureManager.isGranted,
                     "captureWarm" to ScreenCaptureManager.isWarm(),
-                    "uptime" to 0L
+                    "uptime" to ((System.currentTimeMillis() - startedAtMs) / 1000L)
                 )))
 
                 // ─── UI Tree ────────────────────────────────
@@ -259,20 +263,24 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             ?: return errorResponse(503, "Accessibility service not enabled")
 
         val req = parseBody(session, ScrollRequest::class.java) ?: return errorResponse(400, "Invalid request")
-        val direction = if (req.direction == "up")
+        val dirStr = (req.direction ?: "down").lowercase()
+        val direction = if (dirStr == "up" || dirStr == "left")
             AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD
         else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
 
         val success = if (req.viewId != null) {
             service.scrollNode(req.viewId, direction)
         } else {
-            // Fallback: swipe gesture
-            val metrics = context.resources.displayMetrics
-            val cx = metrics.widthPixels / 2
-            when (req.direction) {
-                "up" -> service.swipe(cx, metrics.heightPixels * 2 / 3, cx, metrics.heightPixels / 3)
-                "down" -> service.swipe(cx, metrics.heightPixels / 3, cx, metrics.heightPixels * 2 / 3)
-                else -> false
+            // Fallback: swipe gesture using full physical display bounds
+            val dims = ScreenCaptureManager.getScreenMetrics(context)
+            val cx = dims.width / 2
+            val cy = dims.height / 2
+            when (dirStr) {
+                "up" -> service.swipe(cx, dims.height * 2 / 3, cx, dims.height / 3)
+                "down" -> service.swipe(cx, dims.height / 3, cx, dims.height * 2 / 3)
+                "left" -> service.swipe(dims.width * 2 / 3, cy, dims.width / 3, cy)
+                "right" -> service.swipe(dims.width / 3, cy, dims.width * 2 / 3, cy)
+                else -> return errorResponse(400, "Unknown scroll direction: $dirStr")
             }
         }
         return json(ApiResponse(success))
@@ -285,14 +293,15 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             ?: return errorResponse(503, "Accessibility service not enabled")
 
         val req = parseBody(session, PressRequest::class.java) ?: return errorResponse(400, "Invalid request")
-        val success = when (req.key.lowercase()) {
+        val key = req.key ?: return errorResponse(400, "Missing key")
+        val success = when (key.lowercase()) {
             "back" -> service.pressBack()
             "home" -> service.pressHome()
             "recents", "overview" -> service.pressRecents()
             "notifications" -> service.pressNotifications()
             "quick_settings", "settings" -> service.pressQuickSettings()
             "power" -> service.pressPowerDialog()
-            else -> return errorResponse(400, "Unknown key: ${req.key}")
+            else -> return errorResponse(400, "Unknown key: $key")
         }
         return json(ApiResponse(success))
     }
@@ -304,16 +313,16 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             ?: return errorResponse(503, "Accessibility service not enabled")
 
         val req = parseBody(session, TypeRequest::class.java) ?: return errorResponse(400, "Invalid request")
+        val text = req.text ?: return errorResponse(400, "Missing text")
 
         val success = if (req.viewId != null) {
-            service.setText(req.viewId, req.text)
+            service.setText(req.viewId, text)
         } else {
             // First attempt to type directly into currently focused input field
-            val typed = service.typeIntoFocusedNode(req.text)
+            val typed = service.typeIntoFocusedNode(text)
             if (!typed) {
                 // Fallback: set primary clip
-                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-                clipboard.setPrimaryClip(ClipData.newPlainText("ai_companion", req.text))
+                setClipboardText(text)
             }
             true
         }
@@ -342,7 +351,10 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             }
 
             req.`package`?.let { intent.setPackage(it) }
-            req.className?.let { intent.component = ComponentName(req.`package`!!, it) }
+            req.className?.let { cls ->
+                val pkg = req.`package` ?: return errorResponse(400, "Provide package when specifying className")
+                intent.component = ComponentName(pkg, cls)
+            }
             req.extras?.forEach { (key, value) ->
                 intent.putExtra(key, value)
             }
@@ -628,9 +640,47 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
 
     // ─── Clipboard ─────────────────────────────────────────────
 
+    private fun <T> runWithClipboard(block: (ClipboardManager) -> T): T {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P || Looper.myLooper() != null) {
+            val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            return block(clipboard)
+        }
+        // API 26-27 initializes an internal Handler on the calling thread's Looper
+        val resultRef = AtomicReference<T>()
+        val errorRef = AtomicReference<Throwable?>()
+        val latch = CountDownLatch(1)
+        mainHandler.post {
+            try {
+                val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                resultRef.set(block(clipboard))
+            } catch (t: Throwable) {
+                errorRef.set(t)
+            } finally {
+                latch.countDown()
+            }
+        }
+        if (!latch.await(2, TimeUnit.SECONDS)) {
+            throw IOException("Clipboard operation timed out")
+        }
+        errorRef.get()?.let { throw it }
+        return resultRef.get()
+    }
+
+    private fun setClipboardText(text: String) {
+        runWithClipboard { clipboard ->
+            clipboard.setPrimaryClip(ClipData.newPlainText("ai_companion", text))
+        }
+    }
+
     private fun getClipboard(): Response {
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        val text = clipboard.primaryClip?.getItemAt(0)?.text?.toString() ?: ""
+        val text = runWithClipboard { clipboard ->
+            val clip = clipboard.primaryClip
+            if (clip != null && clip.itemCount > 0) {
+                clip.getItemAt(0)?.text?.toString() ?: ""
+            } else {
+                ""
+            }
+        }
         return json(ApiResponse(true, mapOf("text" to text)))
     }
 
@@ -639,24 +689,23 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             ?: return errorResponse(400, "Invalid request")
         val text = body["text"] ?: return errorResponse(400, "Missing text")
 
-        val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as android.content.ClipboardManager
-        clipboard.setPrimaryClip(ClipData.newPlainText("ai_companion", text))
+        setClipboardText(text)
         return json(ApiResponse(true))
     }
 
     // ─── Device Info ──────────────────────────────────────────
 
     private fun getDeviceInfo(): Response {
-        val metrics = context.resources.displayMetrics
+        val dims = ScreenCaptureManager.getScreenMetrics(context)
         return json(ApiResponse(true, mapOf(
             "brand" to Build.BRAND,
             "model" to Build.MODEL,
             "device" to Build.DEVICE,
             "sdk" to Build.VERSION.SDK_INT,
             "release" to Build.VERSION.RELEASE,
-            "widthPixels" to metrics.widthPixels,
-            "heightPixels" to metrics.heightPixels,
-            "densityDpi" to metrics.densityDpi,
+            "widthPixels" to dims.width,
+            "heightPixels" to dims.height,
+            "densityDpi" to dims.densityDpi,
             "packageName" to context.packageName
         )))
     }
@@ -775,28 +824,31 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
         }
 
         val req = parseBody(session, SettingsWriteRequest::class.java) ?: return errorResponse(400, "Invalid request. Expected: {\"key\": \"...\", \"value\": \"...\", \"type\": \"string|int|float\"}")
+        val key = req.key ?: return errorResponse(400, "Missing key")
+        val value = req.value ?: return errorResponse(400, "Missing value")
+        val type = (req.type ?: "string").lowercase()
 
         return try {
             val success = when (namespace) {
                 "system" -> {
-                    when (req.type.lowercase()) {
-                        "int" -> Settings.System.putInt(context.contentResolver, req.key, req.value.toIntOrNull() ?: 0)
-                        "float" -> Settings.System.putFloat(context.contentResolver, req.key, req.value.toFloatOrNull() ?: 0f)
-                        else -> Settings.System.putString(context.contentResolver, req.key, req.value)
+                    when (type) {
+                        "int" -> Settings.System.putInt(context.contentResolver, key, value.toIntOrNull() ?: 0)
+                        "float" -> Settings.System.putFloat(context.contentResolver, key, value.toFloatOrNull() ?: 0f)
+                        else -> Settings.System.putString(context.contentResolver, key, value)
                     }
                 }
                 "secure" -> {
-                    when (req.type.lowercase()) {
-                        "int" -> Settings.Secure.putInt(context.contentResolver, req.key, req.value.toIntOrNull() ?: 0)
-                        "float" -> Settings.Secure.putFloat(context.contentResolver, req.key, req.value.toFloatOrNull() ?: 0f)
-                        else -> Settings.Secure.putString(context.contentResolver, req.key, req.value)
+                    when (type) {
+                        "int" -> Settings.Secure.putInt(context.contentResolver, key, value.toIntOrNull() ?: 0)
+                        "float" -> Settings.Secure.putFloat(context.contentResolver, key, value.toFloatOrNull() ?: 0f)
+                        else -> Settings.Secure.putString(context.contentResolver, key, value)
                     }
                 }
                 "global" -> {
-                    when (req.type.lowercase()) {
-                        "int" -> Settings.Global.putInt(context.contentResolver, req.key, req.value.toIntOrNull() ?: 0)
-                        "float" -> Settings.Global.putFloat(context.contentResolver, req.key, req.value.toFloatOrNull() ?: 0f)
-                        else -> Settings.Global.putString(context.contentResolver, req.key, req.value)
+                    when (type) {
+                        "int" -> Settings.Global.putInt(context.contentResolver, key, value.toIntOrNull() ?: 0)
+                        "float" -> Settings.Global.putFloat(context.contentResolver, key, value.toFloatOrNull() ?: 0f)
+                        else -> Settings.Global.putString(context.contentResolver, key, value)
                     }
                 }
                 else -> false
@@ -804,9 +856,9 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             if (success) {
                 json(ApiResponse(true, mapOf(
                     "namespace" to namespace,
-                    "key" to req.key,
-                    "value" to req.value,
-                    "type" to req.type
+                    "key" to key,
+                    "value" to value,
+                    "type" to type
                 )))
             } else {
                 errorResponse(500, "Failed to write setting")
@@ -825,18 +877,19 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
         }
 
         val req = parseBody(session, SettingsDeleteRequest::class.java) ?: return errorResponse(400, "Invalid request. Expected: {\"key\": \"...\"}")
+        val key = req.key ?: return errorResponse(400, "Missing key")
 
         return try {
             val success = when (namespace) {
-                "system" -> Settings.System.putString(context.contentResolver, req.key, "")
-                "secure" -> Settings.Secure.putString(context.contentResolver, req.key, "")
-                "global" -> Settings.Global.putString(context.contentResolver, req.key, "")
+                "system" -> Settings.System.putString(context.contentResolver, key, "")
+                "secure" -> Settings.Secure.putString(context.contentResolver, key, "")
+                "global" -> Settings.Global.putString(context.contentResolver, key, "")
                 else -> false
             }
             if (success) {
                 json(ApiResponse(true, mapOf(
                     "namespace" to namespace,
-                    "key" to req.key,
+                    "key" to key,
                     "deleted" to true,
                     "note" to "Setting set to empty string. True deletion not supported by Android Settings API."
                 )))
@@ -868,7 +921,14 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
         session.parms?.forEach { (k, v) -> params[k] = v }
         session.queryParameterString?.split("&")?.forEach { param ->
             val parts = param.split("=", limit = 2)
-            if (parts.size == 2) params[parts[0]] = java.net.URLDecoder.decode(parts[1], "UTF-8")
+            if (parts.size == 2) {
+                val decoded = try {
+                    java.net.URLDecoder.decode(parts[1], "UTF-8")
+                } catch (_: IllegalArgumentException) {
+                    parts[1]
+                }
+                params[parts[0]] = decoded
+            }
         }
         return params
     }

@@ -19,13 +19,14 @@ Examples:
 from __future__ import annotations
 
 import argparse
+from contextlib import contextmanager
 import socket
 import struct
 import sys
 import threading
 import time
 from dataclasses import dataclass
-from typing import Iterable, Optional, Tuple
+from typing import Iterable, Iterator, Optional, Tuple
 
 try:
     import numpy as np  # type: ignore
@@ -99,15 +100,45 @@ KEY_CODES = {
 }
 
 
-def _recv_exact(sock: socket.socket, view: memoryview) -> None:
-    """Read exactly len(view) bytes directly into a preallocated buffer."""
+def _recv_exact(
+    sock: socket.socket,
+    view: memoryview,
+    *,
+    allow_idle_timeout: bool = False,
+    stop_event: Optional[threading.Event] = None,
+    max_stall_s: float = 10.0,
+) -> bool:
+    """Read exactly len(view) bytes directly into a preallocated buffer.
+
+    When `allow_idle_timeout=True`, returns False *only* if a socket timeout occurs
+    before any byte is read (`offset == 0`). Once `offset > 0` (mid-header or
+    mid-payload), timeouts retry in-place preserving `offset` so TCP framing
+    can never desync.
+    """
     total = len(view)
     offset = 0
+    stall_start: Optional[float] = None
     while offset < total:
-        n = sock.recv_into(view[offset:])
+        if stop_event is not None and stop_event.is_set():
+            raise ConnectionError("Reader stopped")
+        try:
+            n = sock.recv_into(view[offset:])
+        except socket.timeout:
+            if stop_event is not None and stop_event.is_set():
+                raise ConnectionError("Reader stopped")
+            if allow_idle_timeout and offset == 0:
+                return False
+            now = time.monotonic()
+            if stall_start is None:
+                stall_start = now
+            elif now - stall_start >= max_stall_s:
+                raise
+            continue
         if n == 0:
             raise ConnectionError("Socket closed by peer")
         offset += n
+        stall_start = None
+    return True
 
 
 @dataclass
@@ -185,12 +216,14 @@ class FastCompanionClient:
         self._input_sock: Optional[socket.socket] = None
         self._input_lock = threading.Lock()
 
-        # Preallocated buffers (2 alternating slots for safe reader-thread handoff)
+        # Preallocated buffers (triple-buffered slots with refcounts for zero-tear reader handoff)
         self._hdr_buf = bytearray(HDR_SIZE)
         self._hdr_view = memoryview(self._hdr_buf)
         self._ack_buf = bytearray(2)
         self._ack_view = memoryview(self._ack_buf)
-        self._frame_bufs = [bytearray(), bytearray()]
+        self._frame_bufs = [bytearray(), bytearray(), bytearray()]
+        self._slot_refs = [0, 0, 0]
+        self._latest_slot = -1
         self._buf_idx = 0
 
         # Background reader state
@@ -243,18 +276,47 @@ class FastCompanionClient:
         return self._frame_sock
 
     def _read_header(self, sock: socket.socket) -> FrameInfo:
-        _recv_exact(sock, self._hdr_view)
+        _recv_exact(sock, self._hdr_view, max_stall_s=self.timeout)
         return FrameInfo(*HDR_STRUCT.unpack(self._hdr_buf))
 
-    def _read_frame_payload(self, sock: socket.socket, info: FrameInfo) -> Frame:
-        slot = self._buf_idx
-        self._buf_idx ^= 1
-        buf = self._frame_bufs[slot]
-        if len(buf) < info.payload_len:
+    def _read_header_idle(
+        self, sock: socket.socket, stop_event: Optional[threading.Event] = None
+    ) -> Optional[FrameInfo]:
+        got = _recv_exact(
+            sock,
+            self._hdr_view,
+            allow_idle_timeout=True,
+            stop_event=stop_event,
+            max_stall_s=self.timeout,
+        )
+        if not got:
+            return None
+        return FrameInfo(*HDR_STRUCT.unpack(self._hdr_buf))
+
+    def _read_frame_payload(
+        self,
+        sock: socket.socket,
+        info: FrameInfo,
+        *,
+        slot_override: Optional[int] = None,
+        stop_event: Optional[threading.Event] = None,
+    ) -> Frame:
+        if slot_override is None:
+            slot = self._buf_idx
+            self._buf_idx = (self._buf_idx + 1) % len(self._frame_bufs)
+        else:
+            slot = slot_override
+
+        if slot >= 0:
+            buf = self._frame_bufs[slot]
+            if len(buf) < info.payload_len:
+                buf = bytearray(info.payload_len)
+                self._frame_bufs[slot] = buf
+        else:
             buf = bytearray(info.payload_len)
-            self._frame_bufs[slot] = buf
+
         view = memoryview(buf)[: info.payload_len]
-        _recv_exact(sock, view)
+        _recv_exact(sock, view, stop_event=stop_event, max_stall_s=self.timeout)
         return Frame(
             seq=info.seq,
             width=info.width,
@@ -337,13 +399,30 @@ class FastCompanionClient:
         def _loop() -> None:
             try:
                 while not self._reader_stop.is_set():
-                    try:
-                        info = self._read_header(sock)
-                    except socket.timeout:
+                    info = self._read_header_idle(sock, stop_event=self._reader_stop)
+                    if info is None:
                         continue
                     if info.status == FRAME_OK:
-                        frame = self._read_frame_payload(sock, info)
                         with self._latest_lock:
+                            slot = -1
+                            for idx in range(len(self._frame_bufs)):
+                                if idx != self._latest_slot and self._slot_refs[idx] == 0:
+                                    slot = idx
+                                    self._slot_refs[idx] = 1
+                                    break
+                        try:
+                            frame = self._read_frame_payload(
+                                sock, info, slot_override=slot, stop_event=self._reader_stop
+                            )
+                        except BaseException:
+                            if slot >= 0:
+                                with self._latest_lock:
+                                    self._slot_refs[slot] -= 1
+                            raise
+                        with self._latest_lock:
+                            if slot >= 0:
+                                self._slot_refs[slot] -= 1
+                            self._latest_slot = slot
                             self._latest_frame = frame
                     elif info.status == FRAME_NOT_GRANTED:
                         raise PermissionError("Screen capture not granted in AI Companion app")
@@ -372,12 +451,43 @@ class FastCompanionClient:
             self._reader_thread.join(timeout=2.0)
             self._reader_thread = None
 
-    @property
-    def latest_frame(self) -> Optional[Frame]:
+    @contextmanager
+    def checkout_latest_frame(self) -> Iterator[Optional[Frame]]:
+        """Zero-copy context manager pinning the latest pushed frame against overwrites."""
         if self._reader_error is not None:
             raise self._reader_error
         with self._latest_lock:
-            return self._latest_frame
+            frame = self._latest_frame
+            slot = self._latest_slot if frame is not None else -1
+            if slot >= 0:
+                self._slot_refs[slot] += 1
+        try:
+            yield frame
+        finally:
+            if slot >= 0:
+                with self._latest_lock:
+                    self._slot_refs[slot] -= 1
+
+    @property
+    def latest_frame(self) -> Optional[Frame]:
+        """Return a tear-free detached copy of the latest pushed frame.
+
+        For zero-copy access without copying bytes, use `with client.checkout_latest_frame() as f:`.
+        """
+        with self.checkout_latest_frame() as frame:
+            if frame is None:
+                return None
+            return Frame(
+                seq=frame.seq,
+                width=frame.width,
+                height=frame.height,
+                native_width=frame.native_width,
+                native_height=frame.native_height,
+                row_stride=frame.row_stride,
+                timestamp_ns=frame.timestamp_ns,
+                received_ns=frame.received_ns,
+                data=memoryview(bytes(frame.data)),
+            )
 
     # ─── Input Channel (:18792) ────────────────────────────────
 
@@ -580,9 +690,8 @@ def run_benchmark(args: argparse.Namespace) -> None:
             sock.sendall(REQ_START_PUSH.pack(OP_START_PUSH, args.max_fps))
             prev_t = time.perf_counter_ns()
             while time.perf_counter() < t_end:
-                try:
-                    hdr = client._read_header(sock)
-                except socket.timeout:
+                hdr = client._read_header_idle(sock)
+                if hdr is None:
                     continue
                 if hdr.status == FRAME_OK:
                     f = client._read_frame_payload(sock, hdr)
@@ -591,6 +700,12 @@ def run_benchmark(args: argparse.Namespace) -> None:
                     prev_t = now_ns
                     total_bytes += len(f.data)
                     unique_seqs += 1
+                elif hdr.status == FRAME_NOT_GRANTED:
+                    print("ERROR: Screen capture permission revoked during push stream.", file=sys.stderr)
+                    break
+                elif hdr.status == FRAME_ERROR:
+                    print("ERROR: Frame server reported an error during push stream.", file=sys.stderr)
+                    break
             sock.sendall(bytes((OP_STOP_PUSH,)))
             # Close and drop push socket so any in-flight pushed frame cannot desync later commands
             try:

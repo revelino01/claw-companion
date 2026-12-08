@@ -104,10 +104,8 @@ class MainActivity : AppCompatActivity() {
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
+        // onResume() runs immediately after onNewIntent() and consumes request_media_projection once
         setIntent(intent)
-        if (intent.getBooleanExtra("request_media_projection", false)) {
-            requestMediaProjection()
-        }
     }
 
     private fun requestMediaProjection() {
@@ -122,6 +120,8 @@ class MainActivity : AppCompatActivity() {
         if (requestCode == REQUEST_MEDIA_PROJECTION) {
             if (resultCode == RESULT_OK && data != null) {
                 ScreenCaptureManager.setPermissionResult(resultCode, data)
+                // Promote FGS type immediately after user consent while Activity is still foregrounded (Android 14+)
+                ClawForegroundService.instance?.updateForegroundServiceTypeForMediaProjection()
             } else {
                 // User declined: do not stop the server, keep screenshot disabled
                 ScreenCaptureManager.releaseProjection()

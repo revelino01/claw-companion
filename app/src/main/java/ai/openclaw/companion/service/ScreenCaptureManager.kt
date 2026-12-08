@@ -18,17 +18,20 @@ import android.util.DisplayMetrics
 import android.view.WindowManager
 import java.io.Closeable
 import java.nio.ByteBuffer
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 
 /**
- * Low-latency warm screen capture manager with idle auto-teardown.
+ * Low-latency warm screen capture manager with Android 14+ compliant idle pause/resume.
  *
- * Keeps VirtualDisplay + ImageReader alive while frames are actively polled/streamed
- * (~1-3 ms frame reads, GPU-side downscaling, triple-buffered reused ByteArrays with
- * zero per-frame Bitmap/JPEG allocations), then automatically tears down the
- * VirtualDisplay after [idleTimeoutMs] of inactivity so idle battery/heat stays zero.
+ * Creates [VirtualDisplay] **once** per [MediaProjection] session (Android 14+ forbids calling
+ * `createVirtualDisplay()` more than once on the same token). When idle for [idleTimeoutMs],
+ * detaches the surface via `virtualDisplay.setSurface(null)`, closes [ImageReader], and frees
+ * frame byte buffers so GPU mirroring and idle RAM drop to zero. On the next capture request,
+ * resumes via `virtualDisplay.resize(...)` + `virtualDisplay.setSurface(newSurface)` without
+ * re-prompting the user.
  */
 object ScreenCaptureManager {
 
@@ -134,6 +137,8 @@ object ScreenCaptureManager {
     private val frameLock = ReentrantLock()
     private val frameReady = frameLock.newCondition()
     private val seqCounter = AtomicLong(0L)
+    private val displayGen = AtomicLong(0L)
+    private val activePushCount = AtomicInteger(0)
 
     private var captureThread: HandlerThread? = null
     private var captureHandler: Handler? = null
@@ -149,7 +154,29 @@ object ScreenCaptureManager {
     private var pendingResultData: Intent? = null
 
     private val idleReleaseRunnable = Runnable {
-        releaseVirtualDisplay()
+        synchronized(lifecycleLock) {
+            if (activePushCount.get() == 0) {
+                pauseVirtualDisplayLocked()
+            }
+        }
+        frameLock.withLock {
+            frameReady.signalAll()
+        }
+    }
+
+    private val virtualDisplayCallback = object : VirtualDisplay.Callback() {
+        override fun onStopped() {
+            synchronized(lifecycleLock) {
+                pauseVirtualDisplayLocked()
+                virtualDisplay = null
+                vdWidth = 0
+                vdHeight = 0
+                vdDensityDpi = 0
+            }
+            frameLock.withLock {
+                frameReady.signalAll()
+            }
+        }
     }
 
     fun isWarm(): Boolean = warmFlag
@@ -160,8 +187,30 @@ object ScreenCaptureManager {
 
     fun activeHeight(): Int = vdHeight
 
+    fun beginPushSession() {
+        synchronized(lifecycleLock) {
+            activePushCount.incrementAndGet()
+            captureHandler?.removeCallbacks(idleReleaseRunnable)
+        }
+    }
+
+    fun endPushSession() {
+        synchronized(lifecycleLock) {
+            val rem = activePushCount.decrementAndGet()
+            if (rem <= 0) {
+                activePushCount.set(0)
+                touchIdleTimerLocked()
+            }
+        }
+    }
+
     fun setPermissionResult(code: Int, data: Intent) {
         synchronized(lifecycleLock) {
+            // Release any prior MediaProjection so a re-grant takes effect cleanly
+            destroyVirtualDisplayLocked()
+            try { mediaProjection?.stop() } catch (_: Exception) {}
+            mediaProjection = null
+
             pendingResultCode = code
             pendingResultData = data
             isGranted = true
@@ -170,7 +219,7 @@ object ScreenCaptureManager {
     }
 
     /**
-     * Configure default capture dimensions and idle auto-teardown timeout.
+     * Configure default capture dimensions and idle auto-pause timeout.
      * Pass 0 for width/height to use native resolution (or preserve aspect ratio
      * when only one dimension is specified).
      */
@@ -180,6 +229,9 @@ object ScreenCaptureManager {
             configuredHeight = height.coerceAtLeast(0)
             if (idleTimeoutMs != null) {
                 this.idleTimeoutMs = idleTimeoutMs.coerceIn(0L, 3_600_000L)
+                if (warmFlag) {
+                    touchIdleTimerLocked()
+                }
             }
         }
     }
@@ -210,16 +262,17 @@ object ScreenCaptureManager {
     }
 
     fun resolveTargetSize(dims: ScreenDims, reqWidth: Int?, reqHeight: Int?): Pair<Int, Int> {
-        val w = reqWidth ?: configuredWidth
-        val h = reqHeight ?: configuredHeight
+        val maxDim = maxOf(dims.width, dims.height).coerceAtLeast(1)
+        val w = (reqWidth ?: configuredWidth).coerceAtMost(maxDim)
+        val h = (reqHeight ?: configuredHeight).coerceAtMost(maxDim)
         return when {
-            w > 0 && h > 0 -> Pair(w.coerceAtMost(dims.width * 2), h.coerceAtMost(dims.height * 2))
+            w > 0 && h > 0 -> Pair(w, h)
             w > 0 -> {
-                val scaledH = (dims.height.toLong() * w / dims.width).toInt().coerceAtLeast(1)
+                val scaledH = (dims.height.toLong() * w / dims.width).toInt().coerceIn(1, maxDim)
                 Pair(w, scaledH)
             }
             h > 0 -> {
-                val scaledW = (dims.width.toLong() * h / dims.height).toInt().coerceAtLeast(1)
+                val scaledW = (dims.width.toLong() * h / dims.height).toInt().coerceIn(1, maxDim)
                 Pair(scaledW, h)
             }
             else -> Pair(dims.width, dims.height)
@@ -243,6 +296,7 @@ object ScreenCaptureManager {
     private fun touchIdleTimerLocked() {
         val handler = captureHandler ?: return
         handler.removeCallbacks(idleReleaseRunnable)
+        if (activePushCount.get() > 0) return
         val timeout = idleTimeoutMs
         if (timeout > 0L) {
             handler.postDelayed(idleReleaseRunnable, timeout)
@@ -263,6 +317,7 @@ object ScreenCaptureManager {
     private fun ensureMediaProjectionLocked(context: Context): MediaProjection? {
         mediaProjection?.let { return it }
         val data = pendingResultData ?: run {
+            isGranted = false
             lastError = "No permission result. Call /screenshot/grant first."
             return null
         }
@@ -271,13 +326,14 @@ object ScreenCaptureManager {
             val mpm = context.getSystemService(Context.MEDIA_PROJECTION_SERVICE) as MediaProjectionManager
             val code = pendingResultCode
             pendingResultData = null // Token is single-use on API 34+
+            pendingResultCode = 0
 
             val handler = ensureCaptureHandlerLocked()
             val mp = mpm.getMediaProjection(code, data)
             mp.registerCallback(object : MediaProjection.Callback() {
                 override fun onStop() {
                     synchronized(lifecycleLock) {
-                        releaseVirtualDisplayLocked()
+                        destroyVirtualDisplayLocked()
                         mediaProjection = null
                         isGranted = false
                     }
@@ -290,15 +346,20 @@ object ScreenCaptureManager {
             mediaProjection = mp
             mp
         } catch (e: Exception) {
+            // Token has been consumed or rejected; reflect revoked state accurately
+            mediaProjection = null
+            isGranted = false
             lastError = "Projection setup failed: ${e.message}"
             null
         }
     }
 
     /**
-     * Ensures VirtualDisplay + ImageReader are running at (targetW, targetH).
-     * Returns true if freshly created or resized (caller should wait for first frame),
-     * false if already warm at the requested dimensions, or null on failure.
+     * Ensures VirtualDisplay + ImageReader are active at (targetW, targetH).
+     * Reuses the existing VirtualDisplay across pause/resume and resize so Android 14+
+     * single-use createVirtualDisplay() is never called twice on the same MediaProjection.
+     *
+     * Returns true if freshly created, resumed, or resized; false if already warm; null on failure.
      */
     private fun ensureVirtualDisplay(
         context: Context,
@@ -315,34 +376,56 @@ object ScreenCaptureManager {
 
             val existingVd = virtualDisplay
             val existingReader = imageReader
-            if (existingVd != null && existingReader != null &&
+            if (existingVd != null && existingReader != null && warmFlag &&
                 vdWidth == targetW && vdHeight == targetH && vdDensityDpi == dims.densityDpi
             ) {
                 touchIdleTimerLocked()
                 return false
             }
 
+            var newReader: ImageReader? = null
             return try {
-                val newReader = ImageReader.newInstance(
+                newReader = ImageReader.newInstance(
                     targetW,
                     targetH,
                     PixelFormat.RGBA_8888,
                     IMAGE_READER_MAX_IMAGES
                 )
-                newReader.setOnImageAvailableListener({ r -> onImageAvailable(r) }, handler)
+
+                // Publish generation, dimensions, and warmFlag *before* attaching the surface
+                // so the very first SurfaceFlinger frame can never be dropped or cleared by a race.
+                val gen = displayGen.incrementAndGet()
+                val sizeChanged = vdWidth != targetW || vdHeight != targetH || vdDensityDpi != dims.densityDpi
+                vdWidth = targetW
+                vdHeight = targetH
+                vdDensityDpi = dims.densityDpi
+
+                frameLock.withLock {
+                    latestSlotIndex = -1
+                    overflowLatest = null
+                    warmFlag = true
+                }
+
+                newReader.setOnImageAvailableListener({ r -> onImageAvailable(r, gen) }, handler)
 
                 if (existingVd != null) {
                     try {
                         existingVd.surface = null
-                        existingVd.resize(targetW, targetH, dims.densityDpi)
+                        if (sizeChanged) {
+                            existingVd.resize(targetW, targetH, dims.densityDpi)
+                        }
                         existingVd.surface = newReader.surface
                         try {
                             existingReader?.setOnImageAvailableListener(null, null)
                             existingReader?.close()
                         } catch (_: Exception) {}
                         imageReader = newReader
-                    } catch (_: Exception) {
-                        // Fallback for OEMs that reject live VirtualDisplay.resize()
+                        newReader = null
+                    } catch (e: Exception) {
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+                            // Android 14+ forbids calling createVirtualDisplay() again on the same token
+                            throw e
+                        }
                         try { existingVd.release() } catch (_: Exception) {}
                         try {
                             existingReader?.setOnImageAvailableListener(null, null)
@@ -355,10 +438,11 @@ object ScreenCaptureManager {
                             dims.densityDpi,
                             DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                             newReader.surface,
-                            null,
+                            virtualDisplayCallback,
                             handler
                         )
                         imageReader = newReader
+                        newReader = null
                     }
                 } else {
                     virtualDisplay = mp.createVirtualDisplay(
@@ -368,33 +452,35 @@ object ScreenCaptureManager {
                         dims.densityDpi,
                         DisplayManager.VIRTUAL_DISPLAY_FLAG_AUTO_MIRROR,
                         newReader.surface,
-                        null,
+                        virtualDisplayCallback,
                         handler
                     )
                     imageReader = newReader
-                }
-
-                vdWidth = targetW
-                vdHeight = targetH
-                vdDensityDpi = dims.densityDpi
-                warmFlag = true
-
-                frameLock.withLock {
-                    latestSlotIndex = -1
-                    overflowLatest = null
+                    newReader = null
                 }
 
                 touchIdleTimerLocked()
                 true
+            } catch (e: SecurityException) {
+                try { newReader?.close() } catch (_: Exception) {}
+                lastError = "VirtualDisplay permission revoked: ${e.message}"
+                destroyVirtualDisplayLocked()
+                try { mediaProjection?.stop() } catch (_: Exception) {}
+                mediaProjection = null
+                isGranted = false
+                null
             } catch (e: Exception) {
+                try { newReader?.close() } catch (_: Exception) {}
                 lastError = "VirtualDisplay setup failed: ${e.message}"
-                releaseVirtualDisplayLocked()
+                pauseVirtualDisplayLocked()
                 null
             }
         }
     }
 
-    private fun onImageAvailable(reader: ImageReader) {
+    private fun onImageAvailable(reader: ImageReader, gen: Long) {
+        if (gen != displayGen.get()) return
+
         val img: Image = try {
             reader.acquireLatestImage()
         } catch (_: Exception) {
@@ -416,7 +502,7 @@ object ScreenCaptureManager {
             if (totalBytes <= 0) return
 
             val targetSlot = frameLock.withLock {
-                if (!warmFlag) return
+                if (!warmFlag || gen != displayGen.get()) return
                 var chosen: FrameSlot? = null
                 for (s in slots) {
                     if (s.index != latestSlotIndex && s.refCount == 0) {
@@ -457,12 +543,14 @@ object ScreenCaptureManager {
                 targetSlot.timestampNs = tsNs
 
                 frameLock.withLock {
-                    if (!warmFlag) {
+                    if (!warmFlag || gen != displayGen.get()) {
                         if (targetSlot.index >= 0) {
                             targetSlot.refCount = 0
-                            targetSlot.data = ByteArray(0)
-                            targetSlot.byteLength = 0
-                            targetSlot.seq = 0L
+                            if (!warmFlag) {
+                                targetSlot.data = ByteArray(0)
+                                targetSlot.byteLength = 0
+                                targetSlot.seq = 0L
+                            }
                         }
                         return
                     }
@@ -513,18 +601,25 @@ object ScreenCaptureManager {
         val dims = getScreenMetrics(context)
         val (targetW, targetH) = resolveTargetSize(dims, width, height)
         val wasCold = ensureVirtualDisplay(context, targetW, targetH, dims)
-            ?: return AcquireResult.Error(lastError ?: "Capture setup failed")
-
-        val effectiveWaitMs = if (wasCold) maxOf(waitTimeoutMs, firstFrameTimeoutMs) else waitTimeoutMs
-        val deadlineNs = System.nanoTime() + effectiveWaitMs * 1_000_000L
+            ?: return if (!isGranted) AcquireResult.NotGranted
+            else AcquireResult.Error(lastError ?: "Capture setup failed")
 
         frameLock.withLock {
+            val initialCur = overflowLatest ?: if (latestSlotIndex >= 0) slots[latestSlotIndex] else null
+            val hasInitialMatch = initialCur != null && initialCur.width == targetW && initialCur.height == targetH
+            val effectiveWaitMs = if (wasCold || !hasInitialMatch) {
+                maxOf(waitTimeoutMs, firstFrameTimeoutMs)
+            } else {
+                waitTimeoutMs
+            }
+            val deadlineNs = System.nanoTime() + effectiveWaitMs * 1_000_000L
+
             while (true) {
                 if (!isGranted) {
                     return AcquireResult.NotGranted
                 }
                 if (!warmFlag) {
-                    return AcquireResult.Error("Capture released")
+                    return AcquireResult.Error("Capture paused")
                 }
 
                 val cur = overflowLatest ?: if (latestSlotIndex >= 0) slots[latestSlotIndex] else null
@@ -590,31 +685,29 @@ object ScreenCaptureManager {
     }
 
     /**
-     * Tear down only VirtualDisplay + ImageReader + cached frame buffers (keeps MediaProjection
-     * alive so future captures resume without re-prompting the user).
+     * Pause screen mirroring via `VirtualDisplay.setSurface(null)`, close [ImageReader], and
+     * release cached frame memory. Keeps [VirtualDisplay] and [MediaProjection] alive so
+     * future captures resume safely on Android 14+ without re-calling `createVirtualDisplay()`.
      */
     fun releaseVirtualDisplay() {
         synchronized(lifecycleLock) {
-            releaseVirtualDisplayLocked()
+            pauseVirtualDisplayLocked()
         }
         frameLock.withLock {
             frameReady.signalAll()
         }
     }
 
-    private fun releaseVirtualDisplayLocked() {
+    private fun pauseVirtualDisplayLocked() {
         captureHandler?.removeCallbacks(idleReleaseRunnable)
+        displayGen.incrementAndGet()
         warmFlag = false
-        try { virtualDisplay?.release() } catch (_: Exception) {}
-        virtualDisplay = null
+        try { virtualDisplay?.surface = null } catch (_: Exception) {}
         try {
             imageReader?.setOnImageAvailableListener(null, null)
             imageReader?.close()
         } catch (_: Exception) {}
         imageReader = null
-        vdWidth = 0
-        vdHeight = 0
-        vdDensityDpi = 0
 
         frameLock.withLock {
             latestSlotIndex = -1
@@ -629,9 +722,18 @@ object ScreenCaptureManager {
         }
     }
 
+    private fun destroyVirtualDisplayLocked() {
+        pauseVirtualDisplayLocked()
+        try { virtualDisplay?.release() } catch (_: Exception) {}
+        virtualDisplay = null
+        vdWidth = 0
+        vdHeight = 0
+        vdDensityDpi = 0
+    }
+
     fun releaseProjection() {
         synchronized(lifecycleLock) {
-            releaseVirtualDisplayLocked()
+            destroyVirtualDisplayLocked()
             try { mediaProjection?.stop() } catch (_: Exception) {}
             mediaProjection = null
             pendingResultData = null

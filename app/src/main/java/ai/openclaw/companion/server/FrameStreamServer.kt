@@ -224,61 +224,65 @@ class FrameStreamServer(
                             var lastSeq = 0L
                             var lastSendNs = 0L
 
-                            while (running.get() && !socket.isClosed) {
-                                if (input.available() > 0) {
-                                    // Allow client to send OP_STOP_PUSH / OP_RELEASE / OP_CONFIGURE
-                                    break
-                                }
-                                if (minIntervalNs > 0L && lastSendNs > 0L) {
-                                    val elapsed = System.nanoTime() - lastSendNs
-                                    val sleepNs = minIntervalNs - elapsed
-                                    if (sleepNs > 500_000L) {
-                                        try {
-                                            Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
-                                        } catch (_: InterruptedException) {
+                            ScreenCaptureManager.beginPushSession()
+                            try {
+                                while (running.get() && !socket.isClosed) {
+                                    if (input.available() > 0) {
+                                        // Allow client to send OP_STOP_PUSH / OP_RELEASE / OP_CONFIGURE
+                                        break
+                                    }
+                                    if (minIntervalNs > 0L && lastSendNs > 0L) {
+                                        val elapsed = System.nanoTime() - lastSendNs
+                                        val sleepNs = minIntervalNs - elapsed
+                                        if (sleepNs > 500_000L) {
+                                            try {
+                                                Thread.sleep(sleepNs / 1_000_000L, (sleepNs % 1_000_000L).toInt())
+                                            } catch (_: InterruptedException) {
+                                                break
+                                            }
+                                        }
+                                    }
+
+                                    val res = ScreenCaptureManager.acquireFrame(
+                                        context = context,
+                                        afterSeq = lastSeq,
+                                        waitTimeoutMs = 500L
+                                    )
+                                    when (res) {
+                                        is ScreenCaptureManager.AcquireResult.Frame -> {
+                                            res.lease.use { lease ->
+                                                val s = lease.slot
+                                                lastSeq = s.seq
+                                                lastSendNs = System.nanoTime()
+                                                writeHeader(
+                                                    out, hdrBytes, hdrBuf,
+                                                    status = STATUS_OK,
+                                                    width = s.width, height = s.height,
+                                                    nativeWidth = s.nativeWidth, nativeHeight = s.nativeHeight,
+                                                    rowStride = s.rowStride, payloadLen = s.byteLength,
+                                                    seq = s.seq, timestampNs = s.timestampNs
+                                                )
+                                                out.write(s.data, 0, s.byteLength)
+                                                out.flush()
+                                            }
+                                        }
+                                        is ScreenCaptureManager.AcquireResult.Unchanged -> {
+                                            // Keep looping quietly on static screen; push session suppresses idle pause
+                                        }
+                                        is ScreenCaptureManager.AcquireResult.NotGranted -> {
+                                            writeInfoHeader(out, hdrBytes, hdrBuf, STATUS_NOT_GRANTED)
+                                            out.flush()
+                                            break
+                                        }
+                                        is ScreenCaptureManager.AcquireResult.Error -> {
+                                            writeInfoHeader(out, hdrBytes, hdrBuf, STATUS_ERROR)
+                                            out.flush()
                                             break
                                         }
                                     }
                                 }
-
-                                val res = ScreenCaptureManager.acquireFrame(
-                                    context = context,
-                                    afterSeq = lastSeq,
-                                    waitTimeoutMs = 500L
-                                )
-                                when (res) {
-                                    is ScreenCaptureManager.AcquireResult.Frame -> {
-                                        res.lease.use { lease ->
-                                            val s = lease.slot
-                                            lastSeq = s.seq
-                                            lastSendNs = System.nanoTime()
-                                            writeHeader(
-                                                out, hdrBytes, hdrBuf,
-                                                status = STATUS_OK,
-                                                width = s.width, height = s.height,
-                                                nativeWidth = s.nativeWidth, nativeHeight = s.nativeHeight,
-                                                rowStride = s.rowStride, payloadLen = s.byteLength,
-                                                seq = s.seq, timestampNs = s.timestampNs
-                                            )
-                                            out.write(s.data, 0, s.byteLength)
-                                            out.flush()
-                                        }
-                                    }
-                                    is ScreenCaptureManager.AcquireResult.Unchanged -> {
-                                        // Keep VirtualDisplay alive while push client is connected on a static screen
-                                        ScreenCaptureManager.touchIdleTimer()
-                                    }
-                                    is ScreenCaptureManager.AcquireResult.NotGranted -> {
-                                        writeInfoHeader(out, hdrBytes, hdrBuf, STATUS_NOT_GRANTED)
-                                        out.flush()
-                                        break
-                                    }
-                                    is ScreenCaptureManager.AcquireResult.Error -> {
-                                        writeInfoHeader(out, hdrBytes, hdrBuf, STATUS_ERROR)
-                                        out.flush()
-                                        break
-                                    }
-                                }
+                            } finally {
+                                ScreenCaptureManager.endPushSession()
                             }
                         }
 

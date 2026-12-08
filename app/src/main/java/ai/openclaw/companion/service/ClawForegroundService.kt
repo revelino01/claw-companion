@@ -222,7 +222,7 @@ class ClawForegroundService : Service() {
         actualInputPort = 0
         server?.stop()
         server = null
-        ScreenCaptureManager.releaseVirtualDisplay()
+        ScreenCaptureManager.releaseProjection()
         try {
             if (wakeLock?.isHeld == true) {
                 wakeLock?.release()

@@ -12,10 +12,14 @@ class BootReceiver : BroadcastReceiver() {
                 return
             }
             val serviceIntent = Intent(context, ClawForegroundService::class.java)
-            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
-                context.startForegroundService(serviceIntent)
-            } else {
-                context.startService(serviceIntent)
+            try {
+                if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.O) {
+                    context.startForegroundService(serviceIntent)
+                } else {
+                    context.startService(serviceIntent)
+                }
+            } catch (_: Exception) {
+                // Guard against OEM / Android 14+ background foreground-service restrictions on boot
             }
         }
     }

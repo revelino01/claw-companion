@@ -30,11 +30,11 @@ data class TapRequest(val x: Int, val y: Int, val duration: Long? = null, val as
 
 data class SwipeRequest(val x1: Int, val y1: Int, val x2: Int, val y2: Int, val duration: Long? = null, val async: Boolean? = null)
 
-data class TypeRequest(val text: String, val viewId: String? = null)
+data class TypeRequest(val text: String? = null, val viewId: String? = null)
 
-data class PressRequest(val key: String)  // back, home, recents, notifications, quick_settings, power
+data class PressRequest(val key: String? = null)  // back, home, recents, notifications, quick_settings, power
 
-data class ScrollRequest(val viewId: String? = null, val direction: String = "down")
+data class ScrollRequest(val viewId: String? = null, val direction: String? = "down")
 
 data class ClickRequest(val viewId: String? = null, val text: String? = null, val x: Int? = null, val y: Int? = null)
 
@@ -63,13 +63,13 @@ data class SettingsReadRequest(
 )
 
 data class SettingsWriteRequest(
-    val key: String,
-    val value: String,
-    val type: String = "string"  // "string", "int", "float"
+    val key: String? = null,
+    val value: String? = null,
+    val type: String? = null  // "string", "int", "float"
 )
 
 data class SettingsDeleteRequest(
-    val key: String
+    val key: String? = null
 )
 
 data class SettingsValueResponse(
