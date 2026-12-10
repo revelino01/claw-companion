@@ -17,3 +17,6 @@
 -keep class ai.openclaw.companion.server.** { *; }
 
 -dontwarn fi.iki.elonen.**
+
+# ONNX Runtime is called from JNI by class name
+-keep class ai.onnxruntime.** { *; }

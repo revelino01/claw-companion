@@ -14,6 +14,7 @@ import android.provider.Settings
 import android.provider.Telephony
 import android.view.accessibility.AccessibilityNodeInfo
 import ai.openclaw.companion.model.*
+import ai.openclaw.companion.parse.ScreenParser
 import ai.openclaw.companion.MainActivity
 import ai.openclaw.companion.service.ClawAccessibilityService
 import ai.openclaw.companion.service.ClawForegroundService
@@ -94,6 +95,9 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
                 uri == "/screenshot" && method == Method.GET -> screenshot(params)
                 uri == "/screenshot/grant" && method == Method.GET -> requestScreenshotGrant()
                 uri == "/screenshot/release" && method == Method.POST -> releaseScreenshot()
+
+                // ─── Screen Parsing (OmniParser V2) ─────────
+                uri == "/parse" && method == Method.GET -> parseScreen()
 
                 // ─── Notifications ──────────────────────────
                 uri == "/notifications" && method == Method.GET -> getNotifications()
@@ -432,6 +436,44 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
             addHeader("Access-Control-Allow-Origin", "*")
             addHeader("Cache-Control", "no-cache")
         }
+    }
+
+    private fun parseScreen(): Response {
+        // No explicit size: resizing would disturb frame-stream clients sharing the VirtualDisplay.
+        val bitmap = (if (ScreenCaptureManager.isGranted) ScreenCaptureManager.captureScreenshot(context) else null)
+            ?: ClawAccessibilityService.instance?.takeScreenshot()
+            ?: return errorResponse(503, "No screen capture available. Grant screen capture or enable the Accessibility Service.")
+
+        val startedMs = System.currentTimeMillis()
+        val dims = ScreenCaptureManager.getScreenMetrics(context)
+        val elements = try {
+            val scaleX = dims.width.toFloat() / bitmap.width
+            val scaleY = dims.height.toFloat() / bitmap.height
+            ScreenParser.parse(context, bitmap).mapIndexed { id, element ->
+                val left = (element.box.left * scaleX).toInt()
+                val top = (element.box.top * scaleY).toInt()
+                val right = (element.box.right * scaleX).toInt()
+                val bottom = (element.box.bottom * scaleY).toInt()
+                mapOf(
+                    "id" to id,
+                    "type" to element.type,
+                    "text" to (element.text ?: ""),
+                    "bounds" to "$left,$top,$right,$bottom",
+                    "center" to listOf((left + right) / 2, (top + bottom) / 2)
+                )
+            }
+        } catch (e: OutOfMemoryError) {
+            return errorResponse(500, "Not enough memory to parse the screen")
+        } finally {
+            bitmap.recycle()
+        }
+
+        return json(ApiResponse(true, mapOf(
+            "width" to dims.width,
+            "height" to dims.height,
+            "elapsedMs" to (System.currentTimeMillis() - startedMs),
+            "elements" to elements
+        )))
     }
 
     private fun releaseScreenshot(): Response {

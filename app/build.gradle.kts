@@ -15,7 +15,9 @@ android {
         versionName = "1.0.0"
 
         ndk {
-            // No NDK needed for this app
+            // ONNX Runtime and ML Kit ship large native libs; phones only by default.
+            // Emulator builds: ./gradlew assembleDebug -Pemulator
+            abiFilters += if (project.hasProperty("emulator")) "x86_64" else "arm64-v8a"
         }
     }
 
@@ -45,6 +47,10 @@ android {
     buildFeatures {
         viewBinding = true
     }
+
+    androidResources {
+        noCompress += "onnx"
+    }
 }
 
 dependencies {
@@ -66,4 +72,10 @@ dependencies {
     // Lifecycle
     implementation("androidx.lifecycle:lifecycle-service:2.8.7")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+
+    // Screen parsing: OmniParser V2 icon detector + OCR
+    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
+    implementation("com.google.mlkit:text-recognition:16.0.1")
+
+    testImplementation("junit:junit:4.13.2")
 }
