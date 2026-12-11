@@ -15,7 +15,7 @@ import urllib.parse
 
 DEFAULT_BASE_URL = os.environ.get("AI_COMPANION_URL", "http://127.0.0.1:18790")
 
-def make_request(base_url, endpoint, method="GET", data=None, raw_response=False):
+def make_request(base_url, endpoint, method="GET", data=None, raw_response=False, timeout=15):
     url = f"{base_url.rstrip('/')}/{endpoint.lstrip('/')}"
     headers = {}
     body = None
@@ -26,7 +26,7 @@ def make_request(base_url, endpoint, method="GET", data=None, raw_response=False
 
     req = urllib.request.Request(url, data=body, headers=headers, method=method)
     try:
-        with urllib.request.urlopen(req, timeout=15) as resp:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
             content = resp.read()
             if raw_response:
                 return content
@@ -160,6 +160,11 @@ def main():
     ss_parser.add_argument("output", nargs="?", default="screenshot.jpg", help="Output file path (default: screenshot.jpg)")
     ss_parser.add_argument("--format", choices=["jpeg", "png", "webp"], default="jpeg", help="Image format")
     ss_parser.add_argument("--quality", type=int, default=80, help="Quality 1-100 (default: 80)")
+
+    # parse
+    parse_parser = subparsers.add_parser("parse", help="Detect on-screen elements from pixels (on-device OmniParser V2)")
+    parse_parser.add_argument("--find", help="Filter elements by OCR text (case-insensitive)")
+    parse_parser.add_argument("--click", action="store_true", help="Tap the first match (requires --find)")
 
     # notifications
     notif_parser = subparsers.add_parser("notifications", help="Read or manage notifications")
@@ -305,6 +310,28 @@ def main():
         with open(args.output, "wb") as f:
             f.write(raw)
         print(f"Screenshot saved to {args.output} ({len(raw)} bytes)")
+
+    elif args.command == "parse":
+        if args.click and not args.find:
+            parse_parser.error("--click requires --find")
+        # Inference takes seconds, longer on the first call while the model loads.
+        res = make_request(base_url, "/parse", timeout=120)
+        if not res.get("success"):
+            print(json.dumps(res, indent=2))
+            sys.exit(1)
+        if not args.find:
+            print(json.dumps(res, indent=2))
+            return
+        query = args.find.lower()
+        matches = [e for e in res["data"]["elements"] if query in e.get("text", "").lower()]
+        if not matches:
+            print(json.dumps({"success": False, "found": 0, "message": f"No matches found for '{args.find}'"}, indent=2))
+            sys.exit(1)
+        print(json.dumps({"success": True, "found": len(matches), "matches": matches}, indent=2))
+        if args.click:
+            cx, cy = matches[0]["center"]
+            click_res = make_request(base_url, "/tap", method="POST", data={"x": cx, "y": cy})
+            print(f"Clicked center ({cx}, {cy}): {click_res.get('success')}")
 
     elif args.command == "notifications":
         if args.dismiss_all:

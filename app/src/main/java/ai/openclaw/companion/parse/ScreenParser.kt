@@ -84,6 +84,9 @@ object ScreenParser {
         session?.let { return it }
         return OrtSession.SessionOptions().use { options ->
             options.setIntraOpNumThreads(4)
+            // This runs inside an always-on service: don't keep inference buffers between calls.
+            options.setCPUArenaAllocator(false)
+            options.setMemoryPatternOptimization(false)
             environment.createSession(modelFile(context).absolutePath, options)
         }.also { session = it }
     }

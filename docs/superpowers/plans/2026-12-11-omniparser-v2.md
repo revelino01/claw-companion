@@ -10,9 +10,9 @@ See spec. Values: imgsz 1280, conf 0.05, NMS 0.1, overlap 0.7, inside 0.80, pad 
 Zero detections; zero OCR lines; landscape screens; zero-area boxes; concurrent `/parse`; capture not granted.
 
 ## Tasks
-- [ ] 1. `tools/export_icon_detect.py` -> `app/src/main/assets/icon_detect.onnx` (dynamic H/W, gitignored). Verify output `[1,5,N]`.
-- [ ] 2. `parse/ParseCore.kt` (pure Kotlin): `letterbox(w,h)`, `decode(raw, conf, lb)`, `nms(boxes, iou)`, `merge(icons, texts, iou)`.
+- [x] 1. `tools/export_icon_detect.py` -> `app/src/main/assets/icon_detect.onnx` (dynamic H/W, gitignored). Verify output `[1,5,N]`.
+- [x] 2. `parse/ParseCore.kt` (pure Kotlin): `letterbox(w,h)`, `decode(raw, conf, lb)`, `nms(boxes, iou)`, `merge(icons, texts, iou)`.
       JVM tests first in `app/src/test/.../ParseCoreTest.kt`; golden fixture from OmniParser's Python merge.
-- [ ] 3. `parse/ScreenParser.kt` (ORT + ML Kit), `/parse` route, Gradle deps, ProGuard keep. Check `assembleDebug`.
-- [ ] 4. `companion.py` `parse` subcommand, SKILL.md, API reference, README, installers' notes.
-- [ ] 5. `build.yml`: export step and unit tests.
+- [x] 3. `parse/ScreenParser.kt` (ORT + ML Kit), `/parse` route, Gradle deps, ProGuard keep. Check `assembleDebug`.
+- [x] 4. `companion.py` `parse` subcommand, SKILL.md, API reference, README, installers' notes.
+- [x] 5. `build.yml`: export step and unit tests.

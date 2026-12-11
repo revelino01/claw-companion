@@ -1,6 +1,6 @@
 ---
 name: ai-companion
-description: Automate Android device interactions via the local AI Companion HTTP server and `companion` CLI. Use to inspect the on-screen UI hierarchy, find and click elements, tap coordinates, swipe/scroll, type text, capture screenshots, read notifications, and launch apps or deep links.
+description: Automate Android device interactions via the local AI Companion HTTP server and `companion` CLI. Use to inspect the on-screen UI hierarchy, find and click elements, tap coordinates, swipe/scroll, type text, capture screenshots, detect elements from pixels, read notifications, and launch apps or deep links.
 ---
 
 # AI Companion Skill
@@ -48,6 +48,7 @@ Run `companion -h` for top-level help or `companion <command> -h` for command-sp
 | `launch` | `<package_or_uri> [--package pkg] [--uri uri] [--action act]` | Launch an app by package name or open a deep-link URI |
 | `packages` | `[query] [--query <q>] [--limit 100]` | List or search installed app package names |
 | `screenshot` | `[output.jpg] [--format jpeg\|png\|webp] [--quality 80]` | Capture screen pixels to a file |
+| `parse` | `[--find <text>] [--click]` | Detect text and icons from screen pixels, for screens the UI tree cannot describe |
 | `notifications` | `[--dismiss <key>] [--dismiss-all]` | Read active notifications or dismiss them |
 | `clipboard` | `[text]` | Get clipboard contents or set clipboard text |
 | `sms` | `[--limit 25] [--send-to <phone> --message <text>]` | Read recent SMS messages or send an SMS |
@@ -57,11 +58,12 @@ Run `companion -h` for top-level help or `companion <command> -h` for command-sp
 
 ---
 
-## 3. Choosing Between UI Hierarchy & Screenshots
+## 3. Choosing Between UI Hierarchy, Parse & Screenshots
 
 | Strategy | When to Use | Advantages |
 | :--- | :--- | :--- |
 | **UI Hierarchy (`companion ui`)** | **Default choice** for apps, settings, forms, chat apps, and system UI. | Fast (<50ms), exact bounds/centers, `--find` & `--click` support, no OCR needed. |
+| **Parse (`companion parse`)** | Games, canvases, maps, WebViews: anywhere the UI tree is empty or incomplete. | Tap centers from pixels, on-device. Takes seconds. Icons without text have empty `text`. |
 | **Screenshot (`companion screenshot`)** | Games, custom canvases, image viewers, maps, or visual verification. | Shows true pixel rendering when accessibility nodes are obscured. |
 
 ---

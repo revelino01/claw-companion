@@ -190,6 +190,27 @@ Launches the companion app on-screen to trigger the Android MediaProjection cons
 ### `POST /screenshot/release`
 Immediately pauses screen mirroring (`VirtualDisplay.setSurface(null)`) and frees cached frame buffers while keeping the `MediaProjection` session alive for Android 14+ resume.
 
+### `GET /parse`
+Detects elements from screen pixels, on the device: the OmniParser V2 icon detector plus ML Kit Latin OCR. No icon captions. Uses screen capture, falling back to the Accessibility Service screenshot. Takes seconds; allow a long timeout.
+- **Response**:
+  ```json
+  {
+    "success": true,
+    "data": {
+      "width": 1080,
+      "height": 2400,
+      "elapsedMs": 2100,
+      "elements": [
+        { "id": 0, "type": "text", "text": "Fri, Dec 11", "bounds": "128,233,337,285", "center": [232, 259] },
+        { "id": 1, "type": "icon", "text": "Gmail", "bounds": "321,1442,498,1691", "center": [409, 1566] }
+      ]
+    }
+  }
+  ```
+  - `bounds` / `center` are device pixels, ready for `/tap`.
+  - `type` is `text` (OCR line) or `icon` (detected control). `text` is the OCR content inside it, or empty.
+- **Errors**: `503` when no capture method is available.
+
 ---
 
 ## 5. Device Utilities

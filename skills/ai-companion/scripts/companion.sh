@@ -56,6 +56,7 @@ Commands:
   launch <package_or_uri>    Launch an app package or deep-link URI
   packages [query]           List or search installed packages
   screenshot [output.jpg]    Capture device screenshot
+  parse                      Detect on-screen elements from pixels
   notifications              List recent active notifications
   clipboard [text]           Get or set clipboard contents
   sms [limit]                Read recent SMS messages (default 25)
@@ -162,6 +163,10 @@ case "$CMD" in
     packages)
         Q="${1:-}"
         curl -s -G "${BASE_URL}/packages" --data-urlencode "q=${Q}" --data-urlencode "limit=100"
+        echo ""
+        ;;
+    parse)
+        curl -s -m 120 "${BASE_URL}/parse"
         echo ""
         ;;
     screenshot)

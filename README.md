@@ -32,6 +32,7 @@ AI Companion runs entirely on your Android device as a foreground service with a
 | `/device` | GET | Device info (screen resolution, model, SDK level) |
 | `/packages` | GET | List installed packages (`?q=name&limit=100`) |
 | `/screenshot` | GET | Screenshot capture (`?format=jpeg|png|webp&quality=80`) |
+| `/parse` | GET | Detect text and icons from screen pixels (on-device OmniParser V2) |
 | `/screenshot/grant` | GET | Request screen recording permission |
 | `/settings/system` | GET/POST/DELETE | System settings (read/write/delete) |
 | `/settings/secure` | GET/POST/DELETE | Secure settings — requires `WRITE_SECURE_SETTINGS` via ADB |
@@ -154,6 +155,18 @@ curl -s -X POST http://localhost:18790/settings/system \
 ## Building
 
 The project builds via GitHub Actions. Push to `main` to trigger a debug build and release APK.
+
+The screen parser's model is not in the repository. Export it before a local build:
+
+```bash
+pip install ultralytics onnx onnxslim
+python tools/export_icon_detect.py
+./gradlew assembleDebug            # arm64 phones; add -Pemulator for x86_64 emulators
+```
+
+## Screen parsing and licensing
+
+`/parse` uses the `icon_detect` model from [microsoft/OmniParser-v2.0](https://huggingface.co/microsoft/OmniParser-v2.0), which is **AGPL-3.0**. APKs built from this repository include it, so distributing them is subject to that license. OCR uses Google ML Kit. OmniParser's Florence-2 icon captioning is not included.
 
 ## Requirements
 

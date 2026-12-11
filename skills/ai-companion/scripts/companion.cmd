@@ -108,6 +108,11 @@ if /i "%CMD%"=="launch" (
     exit /b 0
 )
 if /i "%CMD%"=="screenshot" goto cmd_screenshot
+if /i "%CMD%"=="parse" (
+    curl.exe -s -m 120 "%BASE_URL%/parse"
+    echo.
+    exit /b 0
+)
 if /i "%CMD%"=="notifications" (
     curl.exe -s "%BASE_URL%/notifications"
     echo.
@@ -152,5 +157,5 @@ exit /b 0
 echo AI Companion CLI (Windows CMD)
 echo.
 echo Usage: companion ^<command^> [args...]
-echo Commands: health, device, ui [prune], tap ^<x^> ^<y^>, swipe ^<x1^> ^<y1^> ^<x2^> ^<y2^>, scroll ^<dir^>, press ^<key^>, type ^<text^>, launch ^<pkg_or_uri^>, screenshot [file], notifications, clipboard [text], stop
+echo Commands: health, device, ui [prune], tap ^<x^> ^<y^>, swipe ^<x1^> ^<y1^> ^<x2^> ^<y2^>, scroll ^<dir^>, press ^<key^>, type ^<text^>, launch ^<pkg_or_uri^>, screenshot [file], parse, notifications, clipboard [text], stop
 exit /b 1
