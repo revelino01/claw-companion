@@ -13,11 +13,22 @@ android {
         targetSdk = 35
         versionCode = 1
         versionName = "1.0.0"
+    }
 
-        ndk {
-            // ONNX Runtime and ML Kit ship large native libs; phones only by default.
-            // Emulator builds: ./gradlew assembleDebug -Pemulator
-            abiFilters += if (project.hasProperty("emulator")) "x86_64" else "arm64-v8a"
+    // standard: no native code, any CPU, MIT.
+    // parse: adds /parse (OmniParser V2 detector + OCR), 64-bit ARM, APK distributed under AGPL-3.0.
+    flavorDimensions += "parser"
+    productFlavors {
+        create("standard") {
+            dimension = "parser"
+        }
+        create("parse") {
+            dimension = "parser"
+            versionNameSuffix = "-parse"
+            ndk {
+                // Emulator builds: ./gradlew assembleParseDebug -Pemulator
+                abiFilters += if (project.hasProperty("emulator")) "x86_64" else "arm64-v8a"
+            }
         }
     }
 
@@ -47,10 +58,6 @@ android {
     buildFeatures {
         viewBinding = true
     }
-
-    androidResources {
-        noCompress += "onnx"
-    }
 }
 
 dependencies {
@@ -74,8 +81,8 @@ dependencies {
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
 
     // Screen parsing: OmniParser V2 icon detector + OCR
-    implementation("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
-    implementation("com.google.mlkit:text-recognition:16.0.1")
+    "parseImplementation"("com.microsoft.onnxruntime:onnxruntime-android:1.22.0")
+    "parseImplementation"("com.google.mlkit:text-recognition:16.0.1")
 
     testImplementation("junit:junit:4.13.2")
 }

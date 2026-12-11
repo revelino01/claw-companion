@@ -4,7 +4,7 @@
     pip install ultralytics onnx onnxslim
     python tools/export_icon_detect.py
 
-Writes app/src/main/assets/icon_detect.onnx (not committed; weights are AGPL-3.0).
+Writes app/src/parse/assets/icon_detect.onnx (not committed; weights are AGPL-3.0).
 """
 import shutil
 import tempfile
@@ -44,7 +44,7 @@ def halve_weights(path: str) -> None:
 
 
 def main() -> None:
-    out = Path(__file__).resolve().parent.parent / "app/src/main/assets" / ASSET_NAME
+    out = Path(__file__).resolve().parent.parent / "app/src/parse/assets" / ASSET_NAME
     with tempfile.TemporaryDirectory() as tmp:
         weights = Path(tmp) / "model.pt"
         urllib.request.urlretrieve(URL, weights)

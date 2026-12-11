@@ -68,6 +68,7 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
                     "notificationListener" to (ClawNotificationListener.instance != null),
                     "captureGranted" to ScreenCaptureManager.isGranted,
                     "captureWarm" to ScreenCaptureManager.isWarm(),
+                    "parse" to ScreenParser.AVAILABLE,
                     "uptime" to ((System.currentTimeMillis() - startedAtMs) / 1000L)
                 )))
 
@@ -439,6 +440,9 @@ class ClawHttpServer(port: Int, private val context: Context) : NanoHTTPD("127.0
     }
 
     private fun parseScreen(): Response {
+        if (!ScreenParser.AVAILABLE) {
+            return errorResponse(501, "This build has no screen parser. Install the -parse APK.")
+        }
         // No explicit size: resizing would disturb frame-stream clients sharing the VirtualDisplay.
         val bitmap = (if (ScreenCaptureManager.isGranted) ScreenCaptureManager.captureScreenshot(context) else null)
             ?: ClawAccessibilityService.instance?.takeScreenshot()

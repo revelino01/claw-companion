@@ -18,6 +18,8 @@ import java.util.concurrent.TimeUnit
 /** On-device screen parsing: OmniParser V2 icon detector (ONNX Runtime) plus ML Kit OCR. */
 object ScreenParser {
 
+    const val AVAILABLE = true
+
     private const val MODEL_ASSET = "icon_detect.onnx"
     private const val PAD_GREY = 114f / 255f
 

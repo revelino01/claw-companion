@@ -161,15 +161,26 @@ The screen parser's model is not in the repository. Export it before a local bui
 ```bash
 pip install ultralytics onnx onnxslim
 python tools/export_icon_detect.py
-./gradlew assembleDebug            # arm64 phones; add -Pemulator for x86_64 emulators
+./gradlew assembleStandardDebug    # no /parse
+./gradlew assembleParseDebug       # with /parse; add -Pemulator for x86_64 emulators
 ```
 
-## Screen parsing and licensing
+| APK | `/parse` | CPU | License |
+|-----|----------|-----|---------|
+| `ai-companion-vX.Y.Z.apk` | No (returns 501) | Any | MIT |
+| `ai-companion-vX.Y.Z-parse.apk` | Yes | arm64-v8a | AGPL-3.0 |
 
-`/parse` uses the `icon_detect` model from [microsoft/OmniParser-v2.0](https://huggingface.co/microsoft/OmniParser-v2.0), which is **AGPL-3.0**. APKs built from this repository include it, so distributing them is subject to that license. OCR uses Google ML Kit. OmniParser's Florence-2 icon captioning is not included.
+The export step above is only needed for the `-parse` build.
+
+## License
+
+The source code is [MIT](LICENSE).
+
+The `-parse` APK also contains the `icon_detect` model from [microsoft/OmniParser-v2.0](https://huggingface.co/microsoft/OmniParser-v2.0), which is **AGPL-3.0**, so that APK as a whole is distributed under [AGPL-3.0](https://www.gnu.org/licenses/agpl-3.0.html). Its corresponding source is this repository plus the model at the revision pinned in `tools/export_icon_detect.py`. OCR uses Google ML Kit, under Google's terms. OmniParser's Florence-2 icon captioning is not included.
 
 ## Requirements
 
-- Android 8.0+ (API 26), 64-bit ARM (arm64-v8a)
+- Android 8.0+ (API 26)
+- The `-parse` APK additionally needs a 64-bit ARM (arm64-v8a) device
 - No root required
 - Permissions: Accessibility, Notification Access, SMS, Contacts, Call Log

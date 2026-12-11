@@ -9,4 +9,4 @@
 *.aab
 /app/build
 /app/release
-/app/src/main/assets/icon_detect.onnx
+/app/src/parse/assets/icon_detect.onnx

@@ -209,7 +209,7 @@ Detects elements from screen pixels, on the device: the OmniParser V2 icon detec
   ```
   - `bounds` / `center` are device pixels, ready for `/tap`.
   - `type` is `text` (OCR line) or `icon` (detected control). `text` is the OCR content inside it, or empty.
-- **Errors**: `503` when no capture method is available.
+- **Errors**: `501` on the standard APK (only the `-parse` APK has this endpoint; `/health` reports `"parse": true|false`), `503` when no capture method is available.
 
 ---
 
