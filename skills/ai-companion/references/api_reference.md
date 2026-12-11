@@ -21,6 +21,7 @@ Returns runtime status, active ports (HTTP + parallel binary servers), and subsy
       "notificationListener": true,
       "captureGranted": true,
       "captureWarm": false,
+      "parse": true,
       "uptime": 42
     }
   }

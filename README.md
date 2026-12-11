@@ -32,7 +32,7 @@ AI Companion runs entirely on your Android device as a foreground service with a
 | `/device` | GET | Device info (screen resolution, model, SDK level) |
 | `/packages` | GET | List installed packages (`?q=name&limit=100`) |
 | `/screenshot` | GET | Screenshot capture (`?format=jpeg|png|webp&quality=80`) |
-| `/parse` | GET | Detect text and icons from screen pixels (on-device OmniParser V2) |
+| `/parse` | GET | Detect text and icons from screen pixels (on-device OmniParser V2; `-parse` APK only) |
 | `/screenshot/grant` | GET | Request screen recording permission |
 | `/settings/system` | GET/POST/DELETE | System settings (read/write/delete) |
 | `/settings/secure` | GET/POST/DELETE | Secure settings — requires `WRITE_SECURE_SETTINGS` via ADB |
@@ -41,7 +41,7 @@ AI Companion runs entirely on your Android device as a foreground service with a
 
 ## Setup
 
-1. Install the APK.
+1. Install one APK from [Releases](https://github.com/revelino01/claw-companion/releases): `ai-companion-vX.Y.Z.apk` (small, any CPU), or `ai-companion-vX.Y.Z-parse.apk` if you want `/parse` (64-bit ARM). Switching between them may need an uninstall first.
 2. Enable **Accessibility Service** for AI Companion.
 3. Enable **Notification Access** for AI Companion.
 4. Enable **Draw Over Other Apps** (Overlay).
@@ -85,6 +85,7 @@ The installer automatically:
    companion ui true
    companion tap 540 1200
    companion screenshot screen.jpg
+   companion parse --find "Play" --click   # -parse APK only
    ```
 
 ## AI Agent Skill Guide
@@ -143,6 +144,9 @@ curl -s http://localhost:18790/notifications | jq
 curl -s http://localhost:18790/screenshot --output screenshot.jpg
 curl -s "http://localhost:18790/screenshot?format=png" --output screenshot.png
 
+# Detect text and icons from screen pixels (-parse APK only)
+curl -s --max-time 120 http://localhost:18790/parse | jq
+
 # Launch an app
 curl -s -X POST http://localhost:18790/intent -H 'Content-Type: application/json' -d '{"package":"com.whatsapp"}'
 
@@ -154,7 +158,7 @@ curl -s -X POST http://localhost:18790/settings/system \
 
 ## Building
 
-The project builds via GitHub Actions. Push to `main` to trigger a debug build and release APK.
+The project builds via GitHub Actions. CI builds both APKs; a push to `main` also releases them.
 
 The screen parser's model is not in the repository. Export it before a local build:
 

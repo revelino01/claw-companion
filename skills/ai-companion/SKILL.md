@@ -26,7 +26,7 @@ Always verify the companion is active before executing tasks:
 companion health
 # or curl -s http://127.0.0.1:18790/health
 ```
-Ensure `"accessibility": true` in the returned JSON.
+Ensure `"accessibility": true` in the returned JSON. `"parse": true` means this APK supports `companion parse`; if it is `false` or missing, use `ui` and `screenshot` instead.
 
 ---
 
@@ -48,7 +48,7 @@ Run `companion -h` for top-level help or `companion <command> -h` for command-sp
 | `launch` | `<package_or_uri> [--package pkg] [--uri uri] [--action act]` | Launch an app by package name or open a deep-link URI |
 | `packages` | `[query] [--query <q>] [--limit 100]` | List or search installed app package names |
 | `screenshot` | `[output.jpg] [--format jpeg\|png\|webp] [--quality 80]` | Capture screen pixels to a file |
-| `parse` | `[--find <text>] [--click]` | Detect text and icons from screen pixels, for screens the UI tree cannot describe |
+| `parse` | `[--find <text>] [--click]` | Detect text and icons from screen pixels, for screens the UI tree cannot describe. `-parse` APK only |
 | `notifications` | `[--dismiss <key>] [--dismiss-all]` | Read active notifications or dismiss them |
 | `clipboard` | `[text]` | Get clipboard contents or set clipboard text |
 | `sms` | `[--limit 25] [--send-to <phone> --message <text>]` | Read recent SMS messages or send an SMS |
@@ -63,7 +63,7 @@ Run `companion -h` for top-level help or `companion <command> -h` for command-sp
 | Strategy | When to Use | Advantages |
 | :--- | :--- | :--- |
 | **UI Hierarchy (`companion ui`)** | **Default choice** for apps, settings, forms, chat apps, and system UI. | Fast (<50ms), exact bounds/centers, `--find` & `--click` support, no OCR needed. |
-| **Parse (`companion parse`)** | Games, canvases, maps, WebViews: anywhere the UI tree is empty or incomplete. | Tap centers from pixels, on-device. Takes seconds. Icons without text have empty `text`. |
+| **Parse (`companion parse`)** | Games, canvases, maps, WebViews: anywhere the UI tree is empty or incomplete. | Tap centers from pixels, on-device. Takes seconds. Icons without text have empty `text`. Needs the `-parse` APK. |
 | **Screenshot (`companion screenshot`)** | Games, custom canvases, image viewers, maps, or visual verification. | Shows true pixel rendering when accessibility nodes are obscured. |
 
 ---
@@ -117,7 +117,20 @@ companion scroll down
 companion swipe 720 2000 720 600 --duration 300
 ```
 
-### Flow 5: Reading Notifications & OTP Codes
+### Flow 5: Screens Without a Usable UI Tree (`-parse` APK)
+1. Check `companion health` reports `"parse": true`.
+2. Find and tap by visible text:
+   ```bash
+   companion parse --find "Play" --click
+   ```
+3. For icons without text, list everything and tap the chosen element's `center`:
+   ```bash
+   companion parse
+   companion tap <center_x> <center_y>
+   ```
+`--find` matches only text read on screen; icons are not described. Parsing takes a few seconds (longer on the first call).
+
+### Flow 6: Reading Notifications & OTP Codes
 ```bash
 companion notifications
 companion sms --limit 5
