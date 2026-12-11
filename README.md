@@ -170,6 +170,6 @@ python tools/export_icon_detect.py
 
 ## Requirements
 
-- Android 8.0+ (API 26)
+- Android 8.0+ (API 26), 64-bit ARM (arm64-v8a)
 - No root required
 - Permissions: Accessibility, Notification Access, SMS, Contacts, Call Log
